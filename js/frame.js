@@ -129,7 +129,7 @@ export function drawFrame(canvas, o) {
   ctx.font = `700 ${titleSize}px "Noto Nastaliq Urdu", "Almarai", serif`;
   const lines = title ? wrap(ctx, title, w - pad * 2, 3) : [];
   const lineH = titleSize * 2.1;
-  const blockH = lines.length * lineH + (name ? nameSize * 2.6 : 0);
+  const blockH = lines.length * lineH + (name ? nameSize * 3.2 : 0);
   // Portrait: keep text above the bottom fifth where app buttons sit.
   const bottom = portrait ? h * 0.78 : h - pad;
   const top = bottom - blockH;
@@ -151,7 +151,7 @@ export function drawFrame(canvas, o) {
   if (name) {
     ctx.font = `400 ${nameSize}px "Noto Nastaliq Urdu", "Almarai", serif`;
     ctx.fillStyle = VIDEO_COLORS.light;
-    const y = top + lines.length * lineH + nameSize * 1.6;
+    const y = top + lines.length * lineH + nameSize * 2.2;
     // short rule on each side of the name
     const nw = ctx.measureText(name).width;
     ctx.fillText(name, w / 2, y);

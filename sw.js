@@ -1,5 +1,5 @@
 // Offline app shell + Android "share to" target.
-const VERSION = "dv-v1";
+const VERSION = "dv-v2";
 const SHELL = [
   "./", "index.html", "css/app.css", "js/app.js", "js/frame.js", "js/engine.js",
   "vendor/ffmpeg/index.js", "vendor/ffmpeg/classes.js", "vendor/ffmpeg/const.js",
