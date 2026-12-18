@@ -1350,6 +1350,56 @@ $("newBtn").addEventListener("click", () => {
   show("formView");
 });
 
+
+/* ---------- PWA install prompt ---------- */
+let deferredInstall = null;
+const isStandalone = () =>
+  window.matchMedia("(display-mode: standalone)").matches || window.navigator.standalone === true;
+
+function setupInstallPrompt() {
+  if (isStandalone()) return;
+  const card = $("installCard");
+  const btn = $("installBtn");
+  const iosTip = $("installIosTip");
+
+  window.addEventListener("beforeinstallprompt", (e) => {
+    e.preventDefault();
+    deferredInstall = e;
+    iosTip.hidden = true;
+    btn.hidden = false;
+    card.hidden = false;
+  });
+
+  btn.addEventListener("click", async () => {
+    if (!deferredInstall) return;
+    btn.disabled = true;
+    try {
+      deferredInstall.prompt();
+      const choice = await deferredInstall.userChoice;
+      if (choice && choice.outcome === "accepted") {
+        deferredInstall = null;
+        card.hidden = true;
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  window.addEventListener("appinstalled", () => {
+    deferredInstall = null;
+    card.hidden = true;
+  });
+
+  // iOS Safari has no beforeinstallprompt; show a quiet one-line Add to Home Screen guide.
+  const isIos = /iphone|ipad|ipod/i.test(navigator.userAgent) && !window.MSStream;
+  if (isIos) {
+    btn.hidden = true;
+    iosTip.hidden = false;
+    card.hidden = false;
+  }
+}
+setupInstallPrompt();
+
 /* ---------- start ---------- */
 async function init() {
   syncRadios();

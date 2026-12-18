@@ -826,3 +826,24 @@ button.row:active { background: var(--surface-2); }
   font-size: 13px;
   color: var(--danger);
 }
+
+/* PWA install prompt (Android button / iOS Safari hint) */
+.install-card {
+  margin-top: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.install-btn .i { color: var(--light); }
+.install-tip {
+  margin: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 13.5px;
+  line-height: 1.8;
+  text-align: center;
+}
+.install-tip b { color: var(--text); }
