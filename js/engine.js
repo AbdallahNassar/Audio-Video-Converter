@@ -22,12 +22,13 @@ export const SIZES = {
 
 let ff = null;
 let loading = null;
-let loadingInst = null;
-const extraWorkers = new Set();
+let loadingToken = null;
+const idlePool = [];
+const allWorkers = new Set();
 const sinks = new WeakMap(); // per-instance { log, progress } so parallel workers never collide
 
 export function isLoaded() {
-  return !!ff;
+  return !!ff || idlePool.length > 0;
 }
 
 export async function isWasmCached() {
@@ -37,6 +38,14 @@ export async function isWasmCached() {
   } catch {
     return false;
   }
+}
+
+export function canRunParallelWorkers() {
+  // Two full 32 MB WASM instances + MEMFS can OOM 2-4 GB phones; gate on >= 6 GB RAM.
+  const mem = typeof navigator !== "undefined" && navigator.deviceMemory;
+  const cores = (typeof navigator !== "undefined" && navigator.hardwareConcurrency) || 2;
+  if (typeof mem === "number" && mem < 6) return false;
+  return cores >= 4;
 }
 
 function attachSinks(inst) {
@@ -50,8 +59,7 @@ function attachSinks(inst) {
 async function createLoadedWorker(onDownload) {
   const inst = new FFmpeg();
   attachSinks(inst);
-  // When already cached by the SW, pass WASM_URL directly so the browser can
-  // stream-compile without copying 32 MB into a JS Blob first.
+  allWorkers.add(inst);
   const cached = await isWasmCached();
   let wasmURL = WASM_URL;
   let revoke = false;
@@ -61,6 +69,10 @@ async function createLoadedWorker(onDownload) {
   }
   try {
     await inst.load({ coreURL: CORE_URL, wasmURL });
+  } catch (err) {
+    allWorkers.delete(inst);
+    try { inst.terminate(); } catch {}
+    throw err;
   } finally {
     if (revoke) URL.revokeObjectURL(wasmURL);
   }
@@ -71,11 +83,11 @@ export async function load(onDownload) {
   if (ff) return ff;
   if (loading) return loading;
   const token = {};
-  loadingInst = token;
+  loadingToken = token;
   loading = (async () => {
     const inst = await createLoadedWorker(onDownload);
-    // If cancel() was called while loading, discard this worker cleanly.
-    if (loadingInst !== token) {
+    if (loadingToken !== token) {
+      allWorkers.delete(inst);
       inst.terminate();
       throw new EngineError("cancelled");
     }
@@ -85,11 +97,35 @@ export async function load(onDownload) {
   try {
     return await loading;
   } finally {
-    if (loadingInst === token) {
+    if (loadingToken === token) {
       loading = null;
-      loadingInst = null;
+      loadingToken = null;
     }
   }
+}
+
+async function acquireWorker() {
+  if (idlePool.length) return idlePool.pop();
+  if (ff) {
+    const inst = ff;
+    ff = null;
+    return inst;
+  }
+  return createLoadedWorker(null);
+}
+
+function releaseWorker(inst, keepMax = 2) {
+  if (!allWorkers.has(inst)) return;
+  if (!ff) {
+    ff = inst;
+    return;
+  }
+  if (idlePool.length < keepMax - 1) {
+    idlePool.push(inst);
+    return;
+  }
+  allWorkers.delete(inst);
+  try { inst.terminate(); } catch {}
 }
 
 async function fetchWithProgress(url, onDownload) {
@@ -123,13 +159,11 @@ async function run(inst, args, { onTime, duration, probe = false } = {}) {
   const slot = sinks.get(inst) || attachSinks(inst);
   const lines = [];
   slot.log = (m) => {
-    // Long encodes log many lines; only the probe needs the whole text.
     if (!probe && lines.length >= 40) lines.shift();
     lines.push(m);
   };
   slot.progress = (p) => {
     if (!onTime || !duration) return;
-    // p.time is in microseconds of output written
     const t = p.time / 1e6;
     if (t > 0) onTime(Math.min(1, t / duration));
   };
@@ -155,12 +189,65 @@ export function parseProbe(log) {
   return { duration, audioLine, container, sampleRate, isAacLc, mono, hasAudio: !!a };
 }
 
-function canRunParallelWorkers() {
-  // Two full 32 MB WASM instances + MEMFS can OOM 2-4 GB phones; gate on >= 6 GB RAM.
-  const mem = typeof navigator !== "undefined" && navigator.deviceMemory;
-  const cores = (typeof navigator !== "undefined" && navigator.hardwareConcurrency) || 2;
-  if (typeof mem === "number" && mem < 6) return false;
-  return cores >= 4;
+async function encodeAudioParallel(inst, audio, inPath, work, probe, onStage) {
+  const mid = (probe.duration / 2).toFixed(3);
+  const halfDur = probe.duration / 2;
+  const arArgs = probe.sampleRate === 44100 || probe.sampleRate === 48000 ? [] : ["-ar", "44100"];
+  const common = [
+    "-hide_banner", "-loglevel", "warning", "-stats",
+    "-vn", "-map", "0:a:0",
+    "-c:a", "aac", "-aac_coder", "fast",
+    "-b:a", probe.mono ? "96k" : "128k",
+    "-ac", probe.mono ? "1" : "2",
+    ...arArgs,
+  ];
+  let p1 = 0;
+  let p2 = 0;
+  const report = () => onStage("audio", Math.min(0.96, (p1 + p2) / 2));
+
+  const inst2 = await acquireWorker();
+  const job2 = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const in2 = `/ina${job2}`;
+  const w2 = `/wa${job2}`;
+  let p2Bytes = null;
+  try {
+    await inst2.createDir(w2);
+    await inst2.createDir(in2);
+    await inst2.mount("WORKERFS", { files: [new File([audio], "audio")] }, in2);
+
+    const [r1, r2] = await Promise.all([
+      run(inst, ["-i", inPath, "-t", mid, ...common, `${work}/p1.m4a`], {
+        duration: halfDur,
+        onTime: (x) => { p1 = x; report(); },
+      }),
+      run(inst2, ["-ss", mid, "-i", `${in2}/audio`, ...common, `${w2}/p2.m4a`], {
+        duration: halfDur,
+        onTime: (x) => { p2 = x; report(); },
+      }),
+    ]);
+    if (r1.code !== 0 || r2.code !== 0) throw new EngineError("audio-failed");
+    p2Bytes = await inst2.readFile(`${w2}/p2.m4a`);
+  } finally {
+    await inst2.deleteFile(`${w2}/p2.m4a`).catch(() => {});
+    await inst2.unmount(in2).catch(() => {});
+    await inst2.deleteDir(in2).catch(() => {});
+    await inst2.deleteDir(w2).catch(() => {});
+    releaseWorker(inst2);
+  }
+
+  const outPath = `${work}/a.m4a`;
+  await inst.writeFile(`${work}/p2.m4a`, p2Bytes);
+  await inst.writeFile(`${work}/list.txt`, new TextEncoder().encode(`file '${work}/p1.m4a'\nfile '${work}/p2.m4a'\n`));
+  const rc = await run(inst, [
+    "-hide_banner", "-loglevel", "warning",
+    "-f", "concat", "-safe", "0", "-i", `${work}/list.txt`,
+    "-c", "copy", outPath,
+  ]);
+  await inst.deleteFile(`${work}/p1.m4a`).catch(() => {});
+  await inst.deleteFile(`${work}/p2.m4a`).catch(() => {});
+  await inst.deleteFile(`${work}/list.txt`).catch(() => {});
+  if (rc.code !== 0) throw new EngineError("audio-failed");
+  return outPath;
 }
 
 async function encodeAndMuxShape(inst, work, shape, frame, audioPath, { duration, title, rawAdts, onStage, timings }) {
@@ -175,7 +262,6 @@ async function encodeAndMuxShape(inst, work, shape, frame, audioPath, { duration
     const seg = Math.min(segSeconds, Math.ceil(duration) + 1);
     const segFrames = Math.max(1, seg * fps);
     let r = await run(inst, [
-      // Frame JPEG is already rendered at exact SIZES[shape], so skip scale/pad.
       "-hide_banner", "-loglevel", "warning", "-stats",
       "-i", fPath,
       "-vf", `format=yuv420p,loop=loop=${segFrames - 1}:size=1:start=0,setpts=N/${fps}/TB`,
@@ -217,28 +303,22 @@ async function encodeAndMuxShape(inst, work, shape, frame, audioPath, { duration
  * @param {{landscape?: Blob, portrait?: Blob}} frames JPEG frames sized to SIZES[shape]
  * @param {string} title
  * @param {(stage: string, ratio: number) => void} onStage
- * @param {{onResult?: (shape: string, blob: Blob) => void}} [opts]
- * @returns {Promise<{landscape?: Blob, portrait?: Blob, duration: number, timings: Record<string, number>}>}
+ * @param {{onResult?: (shape: string, blob: Blob) => void, allowParallelSubtasks?: boolean}} [opts]
  */
-export async function makeVideos(audio, frames, title, onStage, { onResult } = {}) {
-  // Hold on to this instance: cancel() may clear the global one mid-run.
-  const inst = ff;
-  if (!inst) throw new EngineError("not-loaded");
+export async function makeVideos(audio, frames, title, onStage, { onResult, allowParallelSubtasks = true } = {}) {
+  const inst = await acquireWorker();
   const timings = {};
   const tAll = performance.now();
 
-  const job = String(Date.now());
+  const job = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
   const inDir = `/in${job}`;
   const work = `/w${job}`;
   await inst.createDir(work);
   await inst.createDir(inDir);
-  // WORKERFS reads the file lazily from disk instead of copying it into memory.
-  const src = new File([audio], "audio");
-  await inst.mount("WORKERFS", { files: [src] }, inDir);
+  await inst.mount("WORKERFS", { files: [new File([audio], "audio")] }, inDir);
   const inPath = `${inDir}/audio`;
   const cleanup = [];
   try {
-    // Probe ONCE for both shapes.
     onStage("read", 0);
     let t0 = performance.now();
     const probe = parseProbe((await run(inst, ["-hide_banner", "-i", inPath], { probe: true })).log);
@@ -246,26 +326,29 @@ export async function makeVideos(audio, frames, title, onStage, { onResult } = {
     if (!probe.hasAudio || !probe.duration) throw new EngineError("not-audio", probe.audioLine);
     onStage("read", 1);
 
-    // Transcode non-AAC audio ONCE; share the result across both shapes.
     let audioPath = inPath;
     const copyable = probe.isAacLc && /mov|mp4|m4a|aac/.test(probe.container);
     const rawAdts = copyable && probe.container === "aac";
     if (!copyable) {
-      audioPath = `${work}/a.m4a`;
       t0 = performance.now();
-      const arArgs = probe.sampleRate === 44100 || probe.sampleRate === 48000 ? [] : ["-ar", "44100"];
-      const { code } = await run(inst, [
-        "-hide_banner", "-loglevel", "warning", "-stats",
-        "-i", inPath, "-vn", "-map", "0:a:0",
-        // aac_coder=fast: same size, about half the encode time of the default twoloop.
-        "-c:a", "aac", "-aac_coder", "fast",
-        "-b:a", probe.mono ? "96k" : "128k",
-        "-ac", probe.mono ? "1" : "2",
-        ...arArgs,
-        audioPath,
-      ], { duration: probe.duration, onTime: (r) => onStage("audio", r) });
+      // For long single-file MP3/Opus/WAV (>= 3 min) on capable devices, split audio across 2 workers.
+      if (allowParallelSubtasks && canRunParallelWorkers() && probe.duration >= 180) {
+        audioPath = await encodeAudioParallel(inst, audio, inPath, work, probe, onStage);
+      } else {
+        audioPath = `${work}/a.m4a`;
+        const arArgs = probe.sampleRate === 44100 || probe.sampleRate === 48000 ? [] : ["-ar", "44100"];
+        const { code } = await run(inst, [
+          "-hide_banner", "-loglevel", "warning", "-stats",
+          "-i", inPath, "-vn", "-map", "0:a:0",
+          "-c:a", "aac", "-aac_coder", "fast",
+          "-b:a", probe.mono ? "96k" : "128k",
+          "-ac", probe.mono ? "1" : "2",
+          ...arArgs,
+          audioPath,
+        ], { duration: probe.duration, onTime: (r) => onStage("audio", r) });
+        if (code !== 0) throw new EngineError("audio-failed");
+      }
       timings.audio = Math.round(performance.now() - t0);
-      if (code !== 0) throw new EngineError("audio-failed");
       cleanup.push(audioPath);
     } else {
       timings.audio = 0;
@@ -282,12 +365,10 @@ export async function makeVideos(audio, frames, title, onStage, { onResult } = {
       onStage(`mux-${shape}`, 1);
     };
 
-    // Run landscape and portrait in parallel on devices with enough RAM/cores.
-    if (shapes.length === 2 && canRunParallelWorkers()) {
+    if (allowParallelSubtasks && shapes.length === 2 && canRunParallelWorkers()) {
       const encodedAudioBytes = copyable ? null : await inst.readFile(audioPath);
       const runSecond = async () => {
-        const inst2 = await createLoadedWorker(null);
-        extraWorkers.add(inst2);
+        const inst2 = await acquireWorker();
         const w2 = `/w2${job}`;
         const in2 = `/in2${job}`;
         try {
@@ -304,8 +385,11 @@ export async function makeVideos(audio, frames, title, onStage, { onResult } = {
           const blob = await encodeAndMuxShape(inst2, w2, "portrait", frames.portrait, a2Path, shared);
           deliver("portrait", blob);
         } finally {
-          extraWorkers.delete(inst2);
-          inst2.terminate();
+          await inst2.deleteFile(`${w2}/a.m4a`).catch(() => {});
+          await inst2.unmount(in2).catch(() => {});
+          await inst2.deleteDir(in2).catch(() => {});
+          await inst2.deleteDir(w2).catch(() => {});
+          releaseWorker(inst2);
         }
       };
       const runFirst = async () => {
@@ -328,18 +412,17 @@ export async function makeVideos(audio, frames, title, onStage, { onResult } = {
     await inst.unmount(inDir).catch(() => {});
     await inst.deleteDir(inDir).catch(() => {});
     await inst.deleteDir(work).catch(() => {});
+    releaseWorker(inst);
   }
 }
 
 export function cancel() {
-  loadingInst = null;
+  loadingToken = null;
   loading = null;
-  for (const w of extraWorkers) {
+  ff = null;
+  idlePool.length = 0;
+  for (const w of allWorkers) {
     try { w.terminate(); } catch {}
   }
-  extraWorkers.clear();
-  if (ff) {
-    ff.terminate();
-    ff = null;
-  }
+  allWorkers.clear();
 }

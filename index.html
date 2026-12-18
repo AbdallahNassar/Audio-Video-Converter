@@ -68,11 +68,28 @@
       <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2.5" width="6" height="12" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21.5M8.5 21.5h7"/></svg>
       <span class="row-text">
         <span class="row-label">التسجيل</span>
-        <span class="row-value" id="audioValue">اضغط واختار تسجيل الدرس</span>
+        <span class="row-value" id="audioValue">اضغط واختار تسجيل أو أكتر</span>
       </span>
       <span class="row-action" id="audioAction">اختار</span>
     </button>
-    <input type="file" id="audioInput" accept="audio/*,.m4a,.mp3,.ogg,.opus,.amr,.wav,.aac,.wma,.flac,.webm" hidden>
+    <div class="audio-tools">
+      <button type="button" class="link audio-tool-btn" id="pickFolder">
+        <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+        <span>اختار مجلد كامل</span>
+      </button>
+      <button type="button" class="link audio-tool-btn" id="clearAudios" hidden>مسح الكل</button>
+    </div>
+    <input type="file" id="audioInput" accept="audio/*,.m4a,.mp3,.ogg,.opus,.amr,.wav,.aac,.wma,.flac,.webm" multiple hidden>
+    <input type="file" id="folderInput" webkitdirectory multiple hidden>
+
+    <div class="batch-box" id="batchBox" hidden>
+      <div class="batch-head">
+        <span class="field-label" id="batchCount"></span>
+        <small class="batch-note">عنوان كل فيديو هيتاخد تلقائي من اسم الملف</small>
+      </div>
+      <ul class="batch-list" id="batchList"></ul>
+    </div>
+
     <details class="alt-pick">
       <summary>الأسماء مش ظاهرة في شاشة اختيار الملفات؟</summary>
       <p>الشاشة دي بتاعة الموبايل نفسه، وبتطلع من غير أسماء في بعض موبايلات شاومي (HyperOS)، ومش من التطبيق. تقدر تستغنى عنها: افتح التسجيل من تطبيق التسجيلات أو مدير الملفات واضغط «مشاركة» واختار «فيديو الدرس»، وهيتفتح هنا جاهز. نفس الطريقة تنفع للصورة.</p>
@@ -92,7 +109,7 @@
     </div>
     <input type="file" id="imageInput" accept="image/*" hidden>
 
-    <label class="field">
+    <label class="field" id="titleField">
       <span class="field-label">عنوان الدرس</span>
       <input type="text" id="title" autocomplete="off" enterkeyhint="done" placeholder="مثلًا: شرح الأربعين النووية، الحديث الثالث">
     </label>
@@ -126,19 +143,22 @@
   <!-- WORKING -->
   <section id="workView" class="view" hidden aria-label="جاري عمل الفيديو">
     <h2 class="view-title" id="workTitle">بنعمل الفيديو…</h2>
+    <p class="work-sub" id="batchStatus" hidden></p>
     <div class="lattice" id="lattice" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="التقدم"></div>
     <p class="percent"><span id="percent">٠</span>٪</p>
     <ol class="steps" id="steps"></ol>
+    <ul class="queue" id="batchQueue" hidden></ul>
     <div id="workResults" class="results" hidden></div>
-    <p class="note">سيب الصفحة مفتوحة لحد ما يخلص. الملف مش بيترفع في أي حتة، كله على الموبايل ده.</p>
+    <p class="note">سيب الصفحة مفتوحة لحد ما يخلص. الملف مش بيترفع في أي حتة، كله على الجهاز ده ومن غير نت.</p>
     <button type="button" class="btn btn-quiet" id="cancelBtn">إلغاء</button>
   </section>
 
   <!-- DONE -->
   <section id="doneView" class="view" hidden aria-label="الفيديو جاهز">
-    <h2 class="view-title">الفيديو جاهز</h2>
+    <h2 class="view-title" id="doneTitle">الفيديو جاهز</h2>
+    <button type="button" class="btn btn-primary" id="saveAllBtn" hidden>حفظ كل الفيديوهات</button>
     <div id="results" class="results"></div>
-    <p class="note">بعد الحفظ، الفيديو هتلاقيه في «التنزيلات». تقدر ترفعه من تطبيق يوتيوب أو فيسبوك أو أي تطبيق تاني.</p>
+    <p class="note">بعد الحفظ، الفيديوهات هتلاقيها في «التنزيلات». تقدر ترفعها من تطبيق يوتيوب أو فيسبوك أو أي تطبيق تاني.</p>
     <button type="button" class="btn btn-quiet" id="newBtn">فيديو جديد</button>
   </section>
 
@@ -152,7 +172,7 @@
 
 <footer class="dock" id="dock">
   <button type="button" class="btn btn-make" id="makeBtn">
-    <span>اعمل الفيديو</span>
+    <span id="makeBtnLabel">اعمل الفيديو</span>
   </button>
 </footer>
 

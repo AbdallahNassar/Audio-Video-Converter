@@ -1,10 +1,11 @@
 // Offline app shell + separate WASM core cache + Android "share to" target.
-const SHELL_CACHE = "dv-v6";
+const SHELL_CACHE = "dv-v7";
 const CORE_CACHE = "dv-core-0.12.9";
 const SHARE_CACHE = "dv-share";
 
 const SHELL = [
-  "./", "index.html", "css/app.css", "js/app.js", "js/frame.js", "js/engine.js", "js/engine-webcodecs.js", "js/crop.js", "vendor/mp4-muxer/mp4-muxer.mjs",
+  "./", "index.html", "css/app.css", "js/app.js", "js/frame.js", "js/engine.js", "js/engine-webcodecs.js", "js/crop.js",
+  "vendor/mp4-muxer/mp4-muxer.mjs",
   "vendor/ffmpeg/index.js", "vendor/ffmpeg/classes.js", "vendor/ffmpeg/const.js",
   "vendor/ffmpeg/errors.js", "vendor/ffmpeg/types.js", "vendor/ffmpeg/utils.js", "vendor/ffmpeg/worker.js",
   "vendor/core/ffmpeg-core.js",
@@ -34,7 +35,6 @@ self.addEventListener("fetch", (e) => {
       try {
         const form = await e.request.formData();
         const cache = await caches.open(SHARE_CACHE);
-        // A recording (or a picture) shared from another app: no file picker needed.
         for (const kind of ["audio", "image"]) {
           const file = form.get(kind);
           if (file && typeof file !== "string") {
@@ -51,7 +51,6 @@ self.addEventListener("fetch", (e) => {
 
   if (e.request.method !== "GET" || url.pathname.includes("samples-dev")) return;
 
-  // Keep the 32 MB ffmpeg wasm core in its own versioned cache so shell updates never wipe it.
   if (url.pathname.includes("/vendor/core/")) {
     e.respondWith((async () => {
       const cache = await caches.open(CORE_CACHE);
@@ -64,7 +63,6 @@ self.addEventListener("fetch", (e) => {
     return;
   }
 
-  // App HTML, JS, and CSS: network first so HTML and JS never skew on deploy; fall back to cache offline.
   const isAppCode = e.request.mode === "navigate" || /\/(js|css)\//.test(url.pathname);
   if (isAppCode) {
     e.respondWith((async () => {
@@ -82,7 +80,6 @@ self.addEventListener("fetch", (e) => {
     return;
   }
 
-  // Static assets (fonts, icons, vendor wrappers): cache first.
   e.respondWith((async () => {
     const cache = await caches.open(SHELL_CACHE);
     const hit = await cache.match(e.request, { ignoreSearch: true });

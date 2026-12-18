@@ -7,6 +7,17 @@ const SIZES = {
   portrait: { w: 1080, h: 1920 },
 };
 
+const AUDIO_EXT = /\.(m4a|mp3|ogg|opus|amr|wav|aac|wma|flac|webm|mp4|mpeg|mpga|oga|3gp)$/i;
+const M4A_EXT = /\.(m4a|mp4)$/i;
+const STAGE_LABELS = {
+  read: "قراءة التسجيل",
+  audio: "تجهيز الصوت",
+  "frame-landscape": "رسم العرضي",
+  "frame-portrait": "رسم الطولي",
+  "mux-landscape": "تركيب العرضي",
+  "mux-portrait": "تركيب الطولي",
+};
+
 const $ = (id) => document.getElementById(id);
 const AR = new Intl.NumberFormat("ar-EG");
 
@@ -57,7 +68,8 @@ const idb = {
 // A bad value in storage must never break the form.
 const oneOf = (v, allowed, d) => (allowed.includes(v) ? v : d);
 const state = {
-  audio: null,          // File
+  audios: [],           // [{ file: File, title: string }]
+  audio: null,          // File (first selected file, kept in sync with audios[0])
   audioDuration: 0,
   imageBlob: null,      // Blob (the whole picture; the crop is applied when drawing)
   image: null,          // ImageBitmap | HTMLImageElement
@@ -65,7 +77,7 @@ const state = {
   textMode: oneOf(prefs.get("textMode", "both"), ["both", "title", "none"], "both"),
   shape: oneOf(prefs.get("shape", "landscape"), ["landscape", "portrait", "both"], "landscape"),
   pos: readPos(),       // text block center per shape, fractions; null = default spot
-  results: [],
+  results: [],          // [{ url, fileName }]
 };
 // Where the text actually landed in the last preview (after clamping).
 const shownPos = { landscape: null, portrait: null };
@@ -128,6 +140,18 @@ function fmtSize(bytes) {
   const mb = bytes / 1048576;
   return `${AR.format(mb < 10 ? Math.round(mb * 10) / 10 : Math.round(mb))} ميجا`;
 }
+function isAudioFile(file) {
+  if (!file || !file.name) return false;
+  if (file.name.startsWith(".")) return false;
+  if (file.type && file.type.startsWith("audio/")) return true;
+  return AUDIO_EXT.test(file.name);
+}
+function titleFromFile(file) {
+  return file.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ").trim() || "درس";
+}
+function sortFilesNaturally(files) {
+  return [...files].sort((a, b) => a.name.localeCompare(b.name, "ar", { numeric: true, sensitivity: "base" }));
+}
 function audioDuration(file) {
   return new Promise((res) => {
     const a = document.createElement("audio");
@@ -181,6 +205,15 @@ async function shrinkImage(blob) {
 function safeName(s) {
   return (s || "درس").replace(/[\\/:*?"<>|\n\r\t]+/g, " ").trim().slice(0, 80) || "درس";
 }
+function errorMessage(err) {
+  const kind = err && err.kind;
+  if (kind === "not-audio") return "الملف ده مش تسجيل صوت، أو التسجيل بايظ.";
+  if (kind === "download") return "محتاجين نت أول مرة بس عشان الأداة تتجهز.";
+  if (err && /memory|OOM|allocation/i.test(String(err.message || err))) {
+    return "الموبايل مش مكفّي الملف ده. اقفل التطبيقات التانية وجرّب.";
+  }
+  return "حصلت مشكلة وإحنا بنعمل الفيديو.";
+}
 
 /* ---------- preview ---------- */
 const CANVAS = { landscape: "pvLandscape", portrait: "pvPortrait" };
@@ -220,7 +253,10 @@ function renderPreview() {
     $("preview").classList.toggle("can-move", textOn);
     $("moveBox").hidden = !textOn;
     $("previewNote").textContent = textOn ? "اسحب الكلام على الصورة عشان تحركه" : "ده شكل الفيديو";
-    const o = frameOptions($("title").value || "عنوان الدرس هنا", $("name").value || "اسم الشيخ");
+    const sampleTitle = state.audios.length > 1
+      ? state.audios[0].title
+      : ($("title").value || "عنوان الدرس هنا");
+    const o = frameOptions(sampleTitle, $("name").value || "اسم الشيخ");
     // Only draw what is on screen; the background is cached, so typing redraws just the text.
     for (const s of visibleShapes()) {
       sizePreview(s);
@@ -316,33 +352,110 @@ $("title").addEventListener("input", () => { renderPreview(); hint(""); });
 
 $("pickAudio").addEventListener("click", () => $("audioInput").click());
 $("audioInput").addEventListener("change", async () => {
-  const f = $("audioInput").files && $("audioInput").files[0];
+  const files = $("audioInput").files ? [...$("audioInput").files] : [];
   $("audioInput").value = "";
-  if (f) await setAudio(f);
+  if (files.length) await setAudios(files);
+});
+$("pickFolder").addEventListener("click", () => $("folderInput").click());
+$("folderInput").addEventListener("change", async () => {
+  const files = $("folderInput").files ? [...$("folderInput").files] : [];
+  $("folderInput").value = "";
+  if (files.length) await setAudios(files, { fromFolder: true });
+});
+$("clearAudios").addEventListener("click", () => {
+  state.audios = [];
+  state.audio = null;
+  state.audioDuration = 0;
+  renderAudioState();
 });
 
-async function setAudio(file) {
-  state.audio = file;
+async function setAudios(files, { fromFolder = false } = {}) {
+  const valid = files.filter(isAudioFile);
+  if (!valid.length) {
+    hint(fromFolder ? "المجلد ده مافيهوش ملفات صوت." : "اختار ملف صوت واحد أو أكتر.");
+    return;
+  }
+  const ordered = valid.length > 1 ? sortFilesNaturally(valid) : valid;
+  state.audios = ordered.map((file) => ({ file, title: titleFromFile(file) }));
+  state.audio = state.audios[0].file;
   state.audioDuration = 0;
-  $("pickAudio").classList.add("is-set");
-  $("pickAudio").classList.remove("is-missing");
-  $("audioAction").textContent = "تغيير";
-  $("audioValue").textContent = file.name;
   hint("");
-  // Suggest a title from the file name when the title is still empty.
-  if (!$("title").value) {
-    const base = file.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ").trim();
-    if (base && !/^(rec|record|audio|voice|ptt|aud)[\s\d-]*/i.test(base) && !/^\d[\d\s]*$/.test(base)) {
-      $("title").value = base;
-      renderPreview();
-    }
-  }
+  await renderAudioState();
   warmEngine();
-  const d = await audioDuration(file);
-  if (state.audio === file && d) {
-    state.audioDuration = d;
-    $("audioValue").textContent = `${file.name} · ${fmtDuration(d)}`;
+}
+
+async function renderAudioState() {
+  const count = state.audios.length;
+  state.audio = count ? state.audios[0].file : null;
+  $("pickAudio").classList.toggle("is-set", count > 0);
+  $("pickAudio").classList.remove("is-missing");
+  $("audioAction").textContent = count > 0 ? "تغيير" : "اختار";
+  $("clearAudios").hidden = count <= 1;
+
+  if (count === 0) {
+    $("audioValue").textContent = "اضغط واختار تسجيل أو أكتر";
+    $("batchBox").hidden = true;
+    $("batchList").textContent = "";
+    $("titleField").hidden = false;
+    $("makeBtnLabel").textContent = "اعمل الفيديو";
+    renderPreview();
+    return;
   }
+
+  if (count === 1) {
+    const file = state.audios[0].file;
+    $("audioValue").textContent = file.name;
+    $("batchBox").hidden = true;
+    $("batchList").textContent = "";
+    $("titleField").hidden = false;
+    $("makeBtnLabel").textContent = "اعمل الفيديو";
+    if (!$("title").value) {
+      const base = titleFromFile(file);
+      if (base && base !== "درس" && !/^(rec|record|audio|voice|ptt|aud)[\s\d-]*/i.test(base) && !/^\d[\d\s]*$/.test(base)) {
+        $("title").value = base;
+      }
+    }
+    renderPreview();
+    const d = await audioDuration(file);
+    if (state.audios.length === 1 && state.audios[0].file === file && d) {
+      state.audioDuration = d;
+      $("audioValue").textContent = `${file.name} · ${fmtDuration(d)}`;
+    }
+    return;
+  }
+
+  // Multi-file / folder batch mode
+  $("audioValue").textContent = `${AR.format(count)} تسجيلات جاهزة للتحويل`;
+  $("batchCount").textContent = `التسجيلات المختارة (${AR.format(count)})`;
+  $("batchBox").hidden = false;
+  $("titleField").hidden = true;
+  $("makeBtnLabel").textContent = `اعمل ${AR.format(count)} فيديوهات`;
+
+  const list = $("batchList");
+  list.textContent = "";
+  state.audios.forEach((entry, idx) => {
+    const li = document.createElement("li");
+    li.className = "batch-item";
+    const num = document.createElement("span");
+    num.className = "batch-idx";
+    num.textContent = AR.format(idx + 1);
+    const name = document.createElement("span");
+    name.className = "batch-name";
+    name.textContent = entry.title;
+    name.title = entry.file.name;
+    const rm = document.createElement("button");
+    rm.type = "button";
+    rm.className = "batch-rm";
+    rm.setAttribute("aria-label", `شيل ${entry.title}`);
+    rm.textContent = "×";
+    rm.addEventListener("click", () => {
+      state.audios.splice(idx, 1);
+      renderAudioState();
+    });
+    li.append(num, name, rm);
+    list.append(li);
+  });
+  renderPreview();
 }
 
 // The crop box starts in the video's shape, so the picture fills it with no blurred edges.
@@ -455,6 +568,7 @@ function setProgress(ratio) {
   $("percent").textContent = AR.format(pct);
 }
 
+const PREFIX_STEPS = new Set(["download", "read", "audio"]);
 function buildSteps(shapes, firstTime) {
   const steps = [];
   if (firstTime) steps.push({ id: "download", label: "تجهيز الأداة", weight: 3 });
@@ -484,16 +598,20 @@ function buildSteps(shapes, firstTime) {
     for (const s of steps) {
       let v = done.get(s.id) ?? 0;
       if (s.id === current) reachedCurrent = true;
-      // steps before the current one count as done (e.g. skipped audio work)
-      if (!reachedCurrent && v < 1) { v = 1; done.set(s.id, 1); }
+      // Auto-complete only sequential prefix steps (download/read/audio) so parallel
+      // landscape + portrait shapes never prematurely mark each other done.
+      if (!reachedCurrent && PREFIX_STEPS.has(s.id) && v < 1) {
+        v = 1;
+        done.set(s.id, 1);
+      }
       acc += s.weight * v;
       s.li.classList.toggle("done", v >= 1);
-      s.li.classList.toggle("now", s.id === current && v < 1);
+      s.li.classList.toggle("now", v < 1 && (s.id === current || v > 0));
     }
     setProgress(acc / total);
   };
   return (id, r) => {
-    done.set(id, r);
+    done.set(id, Math.max(done.get(id) ?? 0, r));
     current = id;
     if (!queued) {
       queued = true;
@@ -517,13 +635,23 @@ document.addEventListener("visibilitychange", () => {
 /* ---------- make ---------- */
 let engine = null;
 let engineModPromise = null;
-let wcAbort = null;
+let wcModPromise = null;
+const activeAborts = new Set();
 let running = false;
 let job = 0; // bumps on every start and cancel, so a stale run cannot touch the screen
+
+function setRunning(v) {
+  running = v;
+  $("homeBtn").disabled = v;
+}
 
 function getEngine() {
   engineModPromise = engineModPromise || import("./engine.js").then((m) => { engine = m; return m; });
   return engineModPromise;
+}
+function getWebCodecs() {
+  wcModPromise = wcModPromise || import("./engine-webcodecs.js");
+  return wcModPromise;
 }
 
 // Preload/compile the WASM core in the background while the user fills out the form.
@@ -539,29 +667,52 @@ async function warmEngine({ onlyIfCached = false } = {}) {
 $("makeBtn").addEventListener("click", make);
 async function make() {
   if (running) return;
-  if (!state.audio) {
+  if (!state.audios.length) {
     $("pickAudio").classList.add("is-missing");
     hint("اختار تسجيل الدرس الأول.");
     $("pickAudio").focus();
     return;
   }
+  const isBatch = state.audios.length > 1;
   const title = $("title").value.trim();
-  if (!title && state.textMode !== "none") {
+  if (!isBatch && !title && state.textMode !== "none") {
     hint("اكتب عنوان الدرس.");
     $("title").focus();
     return;
   }
   hint("");
   clearResults();
-  running = true;
+  setRunning(true);
   const my = ++job;
   const shapes = visibleShapes();
   buildLattice();
   setProgress(0);
-  $("workTitle").textContent = "بنعمل الفيديو…";
   $("workResults").hidden = true;
+  $("saveAllBtn").hidden = true;
   show("workView");
   keepAwake(true);
+
+  try {
+    if (isBatch) {
+      await runBatch(my, shapes);
+    } else {
+      await runSingle(my, shapes, title);
+    }
+  } catch (err) {
+    if (my === job) showError(err);
+  } finally {
+    if (my === job) {
+      setRunning(false);
+      keepAwake(false);
+    }
+  }
+}
+
+async function runSingle(my, shapes, title) {
+  $("workTitle").textContent = "بنعمل الفيديو…";
+  $("batchStatus").hidden = true;
+  $("batchQueue").hidden = true;
+  $("steps").hidden = false;
 
   const cards = new Map();
   const onResult = (shape, blob) => {
@@ -578,75 +729,397 @@ async function make() {
     }
   };
 
-  try {
-    const frames = {};
-    const o = frameOptions(title, $("name").value.trim());
-    for (const s of shapes) frames[s] = await renderJpeg({ ...o, pos: state.pos[s] }, SIZES[s].w, SIZES[s].h);
-    if (my !== job) return;
+  const frames = {};
+  const o = frameOptions(title, $("name").value.trim());
+  for (const s of shapes) frames[s] = await renderJpeg({ ...o, pos: state.pos[s] }, SIZES[s].w, SIZES[s].h);
+  if (my !== job) return;
 
-    // Fast path: hardware WebCodecs + pure-JS mp4-muxer (zero 32 MB WASM load for M4A/AAC-LC).
-    let usedWebCodecs = false;
-    if (typeof VideoEncoder !== "undefined") {
-      try {
-        wcAbort = new AbortController();
-        const wcStep = buildSteps(shapes, false);
-        const { tryMakeVideosWebCodecs } = await import("./engine-webcodecs.js");
-        const wcOut = await tryMakeVideosWebCodecs(
-          state.audio,
-          frames,
-          (id, r) => { if (my === job) wcStep(id, r); },
-          { onResult, signal: wcAbort.signal },
-        );
-        usedWebCodecs = !!wcOut;
-      } catch (wcErr) {
-        if (my !== job || (wcAbort && wcAbort.signal.aborted)) return;
-        console.warn("[webcodecs] falling back to ffmpeg.wasm:", wcErr);
-        clearResults();
-        cards.clear();
-      } finally {
-        wcAbort = null;
-      }
-    }
-    if (my !== job) return;
-
-    if (!usedWebCodecs) {
-      const mod = await getEngine();
-      const firstTime = !mod.isLoaded();
-      const step = buildSteps(shapes, firstTime);
-      if (firstTime) {
-        step("download", 0);
-        await mod.load((r) => { if (my === job) step("download", r * 0.97); });
-        if (my !== job) return;
-        step("download", 1);
-      }
-      if (my !== job) return;
-      await mod.makeVideos(
-        state.audio,
+  // Fast path: hardware WebCodecs + pure-JS mp4-muxer (zero 32 MB WASM load for M4A/AAC-LC).
+  let usedWebCodecs = false;
+  if (typeof VideoEncoder !== "undefined") {
+    const ac = new AbortController();
+    activeAborts.add(ac);
+    try {
+      const wcStep = buildSteps(shapes, false);
+      const { tryMakeVideosWebCodecs } = await getWebCodecs();
+      const wcOut = await tryMakeVideosWebCodecs(
+        state.audios[0].file,
         frames,
-        title,
-        (id, r) => { if (my === job) step(id, r); },
-        { onResult },
+        (id, r) => { if (my === job) wcStep(id, r); },
+        { onResult, signal: ac.signal },
       );
-    }
-    if (my !== job) return;
-    setProgress(1);
-    showResultCards(cards, shapes);
-  } catch (err) {
-    if (my === job) showError(err);
-  } finally {
-    if (my === job) {
-      running = false;
-      keepAwake(false);
+      usedWebCodecs = !!wcOut;
+    } catch (wcErr) {
+      if (my !== job || ac.signal.aborted) return;
+      console.warn("[webcodecs] falling back to ffmpeg.wasm:", wcErr);
+      clearResults();
+      cards.clear();
+    } finally {
+      activeAborts.delete(ac);
     }
   }
+  if (my !== job) return;
+
+  if (!usedWebCodecs) {
+    const mod = await getEngine();
+    const firstTime = !mod.isLoaded();
+    const step = buildSteps(shapes, firstTime);
+    if (firstTime) {
+      step("download", 0);
+      await mod.load((r) => { if (my === job) step("download", r * 0.97); });
+      if (my !== job) return;
+      step("download", 1);
+    }
+    if (my !== job) return;
+    await mod.makeVideos(
+      state.audios[0].file,
+      frames,
+      title,
+      (id, r) => { if (my === job) step(id, r); },
+      { onResult },
+    );
+  }
+  if (my !== job) return;
+  setProgress(1);
+  $("doneTitle").textContent = shapes.length > 1 ? "الفيديوهين جاهزين" : "الفيديو جاهز";
+  showResultCards(cards, shapes);
+}
+
+/* ---------- batch conversion with parallelism & live queue ---------- */
+function calcItemProgress(stageMap, shapes) {
+  const weights = { read: 0.05, audio: 0.45 };
+  const frameW = 0.4 / shapes.length;
+  const muxW = 0.1 / shapes.length;
+  for (const s of shapes) {
+    weights[`frame-${s}`] = frameW;
+    weights[`mux-${s}`] = muxW;
+  }
+  let acc = 0;
+  for (const [k, w] of Object.entries(weights)) acc += (stageMap.get(k) ?? 0) * w;
+  return Math.min(1, acc);
+}
+
+function buildQueueCard(item) {
+  const li = document.createElement("li");
+  li.className = "q-item is-queued";
+
+  const head = document.createElement("div");
+  head.className = "q-head";
+  const titleEl = document.createElement("span");
+  titleEl.className = "q-title";
+  titleEl.textContent = item.title;
+  const badge = document.createElement("span");
+  badge.className = "q-badge";
+  badge.textContent = "في الدور";
+  head.append(titleEl, badge);
+
+  const meta = document.createElement("div");
+  meta.className = "q-meta";
+  meta.hidden = true;
+  const stageEl = document.createElement("span");
+  const pctEl = document.createElement("span");
+  meta.append(stageEl, pctEl);
+
+  const bar = document.createElement("div");
+  bar.className = "q-bar";
+  bar.hidden = true;
+  const fill = document.createElement("div");
+  fill.className = "q-fill";
+  bar.append(fill);
+
+  const actions = document.createElement("div");
+  actions.className = "q-actions";
+  actions.hidden = true;
+
+  const errEl = document.createElement("p");
+  errEl.className = "q-err";
+  errEl.hidden = true;
+
+  li.append(head, meta, bar, actions, errEl);
+  item.el = { li, badge, meta, stageEl, pctEl, bar, fill, actions, errEl };
+  return li;
+}
+
+function appendQuickSaveButtons(item, shape, blob, shapes) {
+  const suffix = shapes.length > 1 ? (shape === "landscape" ? " - عرضي" : " - طولي") : "";
+  const fileName = `${safeName(item.title)}${suffix}.mp4`;
+  const url = URL.createObjectURL(blob);
+  const rec = { shape, blob, fileName, url };
+  item.outputs.push(rec);
+  state.results.push({ url, fileName });
+
+  const save = document.createElement("a");
+  save.className = "btn btn-primary";
+  save.href = url;
+  save.download = fileName;
+  save.textContent = shapes.length > 1
+    ? (shape === "landscape" ? `حفظ العرضي (${fmtSize(blob.size)})` : `حفظ الطولي (${fmtSize(blob.size)})`)
+    : `حفظ (${fmtSize(blob.size)})`;
+  item.el.actions.append(save);
+
+  if (typeof navigator.canShare === "function") {
+    const file = new File([blob], fileName, { type: "video/mp4" });
+    if (navigator.canShare({ files: [file] })) {
+      const share = document.createElement("button");
+      share.type = "button";
+      share.className = "btn btn-quiet";
+      share.textContent = "مشاركة";
+      share.addEventListener("click", () => navigator.share({ files: [file], title: item.title }).catch(() => {}));
+      item.el.actions.append(share);
+    }
+  }
+  item.el.actions.hidden = false;
+}
+
+async function runBatch(my, shapes) {
+  const total = state.audios.length;
+  $("workTitle").textContent = `بنعمل ${AR.format(total)} فيديوهات…`;
+  $("steps").hidden = true;
+  $("batchStatus").hidden = false;
+  $("batchQueue").hidden = false;
+  $("batchQueue").textContent = "";
+
+  const items = state.audios.map((entry, idx) => {
+    const item = {
+      idx,
+      file: entry.file,
+      title: entry.title,
+      status: "queued",
+      progress: 0,
+      stage: "",
+      stages: new Map(),
+      outputs: [],
+      error: "",
+      el: null,
+    };
+    $("batchQueue").append(buildQueueCard(item));
+    return item;
+  });
+
+  // Paint overall progress + status at most once per animation frame.
+  let uiQueued = false;
+  const paintBatch = () => {
+    uiQueued = false;
+    if (my !== job) return;
+    let sum = 0;
+    let doneCount = 0;
+    let activeCount = 0;
+    for (const it of items) {
+      sum += it.progress;
+      if (it.status === "done") doneCount++;
+      else if (it.status === "working") activeCount++;
+    }
+    setProgress(sum / items.length);
+    const parts = [];
+    if (activeCount) parts.push(`شغّال على ${AR.format(activeCount)}`);
+    parts.push(`خلص ${AR.format(doneCount)} من ${AR.format(total)}`);
+    $("batchStatus").textContent = parts.join(" · ");
+  };
+  const schedulePaint = () => {
+    if (!uiQueued) {
+      uiQueued = true;
+      requestAnimationFrame(paintBatch);
+    }
+  };
+  paintBatch();
+
+  // Share rendered JPEG frames across the whole batch when there is no text on the image.
+  const speakerName = $("name").value.trim();
+  let sharedFrames = null;
+  if (state.textMode === "none") {
+    sharedFrames = {};
+    const o = frameOptions("", "");
+    for (const s of shapes) sharedFrames[s] = await renderJpeg({ ...o, pos: state.pos[s] }, SIZES[s].w, SIZES[s].h);
+    if (my !== job) return;
+  }
+
+  const hasWebCodecs = typeof VideoEncoder !== "undefined";
+  const allM4a = items.every((it) => M4A_EXT.test(it.file.name));
+  let mod = null;
+  if (!hasWebCodecs || !allM4a) {
+    mod = await getEngine();
+    if (!mod.isLoaded()) {
+      $("batchStatus").textContent = "بنجهّز الأداة أول مرة…";
+      await mod.load((r) => {
+        if (my === job) setProgress(r * 0.08);
+      });
+      if (my !== job) return;
+    }
+  }
+
+  // Parallelism: up to 3 concurrent hardware WebCodecs jobs for M4A, or 2 WASM workers on >= 6 GB RAM.
+  const concurrency = hasWebCodecs && allM4a
+    ? Math.min(3, items.length)
+    : (mod && mod.canRunParallelWorkers() ? Math.min(2, items.length) : 1);
+
+  let nextIdx = 0;
+  const workerLoop = async () => {
+    while (my === job) {
+      const i = nextIdx++;
+      if (i >= items.length) return;
+      const item = items[i];
+      item.status = "working";
+      item.el.li.className = "q-item is-working";
+      item.el.badge.textContent = "شغّال";
+      item.el.meta.hidden = false;
+      item.el.bar.hidden = false;
+      item.el.stageEl.textContent = "بنجهّز الصورة…";
+      item.el.pctEl.textContent = "٠٪";
+      schedulePaint();
+
+      try {
+        let frames = sharedFrames;
+        if (!frames) {
+          frames = {};
+          const o = frameOptions(item.title, speakerName);
+          for (const s of shapes) {
+            frames[s] = await renderJpeg({ ...o, pos: state.pos[s] }, SIZES[s].w, SIZES[s].h);
+          }
+        }
+        if (my !== job) return;
+
+        const onStage = (stageId, r) => {
+          if (my !== job) return;
+          if (stageId === "audio" || stageId.startsWith("frame-") || stageId.startsWith("mux-")) {
+            item.stages.set("read", 1);
+          }
+          if (stageId.startsWith("frame-") || stageId.startsWith("mux-")) {
+            item.stages.set("audio", 1);
+          }
+          item.stages.set(stageId, Math.max(item.stages.get(stageId) ?? 0, r));
+          item.progress = calcItemProgress(item.stages, shapes);
+          const pct = Math.round(item.progress * 100);
+          item.el.stageEl.textContent = STAGE_LABELS[stageId] || "شغّال…";
+          item.el.pctEl.textContent = `${AR.format(pct)}٪`;
+          item.el.fill.style.width = `${pct}%`;
+          schedulePaint();
+        };
+
+        const onItemResult = (shape, blob) => {
+          if (my !== job) return;
+          appendQuickSaveButtons(item, shape, blob, shapes);
+        };
+
+        let usedWebCodecs = false;
+        if (hasWebCodecs && M4A_EXT.test(item.file.name)) {
+          const ac = new AbortController();
+          activeAborts.add(ac);
+          try {
+            const { tryMakeVideosWebCodecs } = await getWebCodecs();
+            const wcOut = await tryMakeVideosWebCodecs(item.file, frames, onStage, {
+              onResult: onItemResult,
+              signal: ac.signal,
+            });
+            usedWebCodecs = !!wcOut;
+          } catch (wcErr) {
+            if (my !== job || ac.signal.aborted) return;
+            console.warn("[webcodecs] batch item falling back to ffmpeg.wasm:", wcErr);
+            // Reset any partial buttons from a failed WebCodecs attempt before FFmpeg fallback.
+            item.outputs.length = 0;
+            item.el.actions.textContent = "";
+            item.el.actions.hidden = true;
+            item.stages.clear();
+          } finally {
+            activeAborts.delete(ac);
+          }
+        }
+        if (my !== job) return;
+
+        if (!usedWebCodecs) {
+          mod = mod || (await getEngine());
+          if (!mod.isLoaded()) await mod.load();
+          if (my !== job) return;
+          await mod.makeVideos(item.file, frames, item.title, onStage, {
+            onResult: onItemResult,
+            // Avoid spawning extra workers inside a parallel batch.
+            allowParallelSubtasks: concurrency === 1,
+          });
+        }
+        if (my !== job) return;
+
+        item.status = "done";
+        item.progress = 1;
+        item.el.li.className = "q-item is-done";
+        item.el.badge.textContent = "جاهز";
+        item.el.meta.hidden = true;
+        item.el.bar.hidden = true;
+        schedulePaint();
+      } catch (err) {
+        if (my !== job) return;
+        console.error("[batch] item failed:", item.file.name, err);
+        item.status = "error";
+        item.progress = 1;
+        item.error = errorMessage(err);
+        item.el.li.className = "q-item is-error";
+        item.el.badge.textContent = "ماتعملش";
+        item.el.meta.hidden = true;
+        item.el.bar.hidden = true;
+        item.el.errEl.textContent = item.error;
+        item.el.errEl.hidden = false;
+        schedulePaint();
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: concurrency }, () => workerLoop()));
+  if (my !== job) return;
+
+  setProgress(1);
+  const succeeded = items.filter((it) => it.status === "done" && it.outputs.length > 0);
+  if (!succeeded.length) {
+    showError(new Error("batch-all-failed"));
+    return;
+  }
+
+  // Build final Done screen with full video preview cards + "Save All" button.
+  const box = $("results");
+  box.textContent = "";
+  const allDownloads = [];
+  for (const it of succeeded) {
+    for (const out of it.outputs) {
+      allDownloads.push({ url: out.url, fileName: out.fileName });
+      box.append(buildResultCard(out.shape, out.blob, shapes, it.title, {
+        existingUrl: out.url,
+        showTitle: true,
+      }));
+    }
+  }
+  $("doneTitle").textContent = succeeded.length === total
+    ? `جاهز ${AR.format(succeeded.length)} فيديوهات`
+    : `خلص ${AR.format(succeeded.length)} من ${AR.format(total)}`;
+
+  const saveAll = $("saveAllBtn");
+  if (allDownloads.length > 1) {
+    saveAll.hidden = false;
+    saveAll.textContent = `حفظ كل الفيديوهات (${AR.format(allDownloads.length)})`;
+    saveAll.onclick = () => triggerBatchDownload(allDownloads);
+  } else {
+    saveAll.hidden = true;
+  }
+  show("doneView");
+}
+
+function triggerBatchDownload(list) {
+  list.forEach((item, idx) => {
+    setTimeout(() => {
+      const a = document.createElement("a");
+      a.href = item.url;
+      a.download = item.fileName;
+      a.style.display = "none";
+      document.body.append(a);
+      a.click();
+      a.remove();
+    }, idx * 350);
+  });
 }
 
 $("cancelBtn").addEventListener("click", () => {
   if (!running) { show("formView"); return; }
   job++;
-  if (wcAbort) { wcAbort.abort(); wcAbort = null; }
+  for (const ac of activeAborts) ac.abort();
+  activeAborts.clear();
   if (engine) engine.cancel();
-  running = false;
+  setRunning(false);
   keepAwake(false);
   clearResults();
   show("formView");
@@ -655,12 +1128,7 @@ $("cancelBtn").addEventListener("click", () => {
 
 function showError(err) {
   console.error(err);
-  const kind = err && err.kind;
-  let msg = "حصلت مشكلة وإحنا بنعمل الفيديو. اقفل الصفحة وافتحها تاني وجرّب.";
-  if (kind === "not-audio") msg = "الملف ده مش تسجيل صوت، أو التسجيل بايظ. اختار ملف التسجيل تاني.";
-  else if (kind === "download") msg = "محتاجين نت أول مرة بس عشان الأداة تتجهز. اتأكد إن النت شغال وجرّب تاني.";
-  else if (err && /memory|OOM|allocation/i.test(String(err.message || err))) msg = "الموبايل مش مكفّي الملف ده. اقفل التطبيقات التانية واختار «عرضي» أو «طولي» بس، مش الاتنين.";
-  $("errorText").textContent = msg;
+  $("errorText").textContent = errorMessage(err);
   show("errorView");
 }
 $("retryBtn").addEventListener("click", () => show("formView"));
@@ -672,22 +1140,27 @@ function clearResults() {
     box.textContent = "";
   }
   $("workResults").hidden = true;
+  $("batchQueue").textContent = "";
   for (const r of state.results) URL.revokeObjectURL(r.url);
   state.results = [];
 }
 
-function buildResultCard(s, blob, shapes, title) {
+function buildResultCard(s, blob, shapes, title, { existingUrl = null, showTitle = false } = {}) {
   const suffix = shapes.length > 1 ? (s === "landscape" ? " - عرضي" : " - طولي") : "";
   const fileName = `${safeName(title)}${suffix}.mp4`;
-  const url = URL.createObjectURL(blob);
-  state.results.push({ url });
+  const url = existingUrl || URL.createObjectURL(blob);
+  if (!existingUrl) state.results.push({ url, fileName });
 
   const card = document.createElement("article");
   card.className = "result";
   const h = document.createElement("h3");
   const size = document.createElement("small");
   size.textContent = ` (${fmtSize(blob.size)})`;
-  h.append(s === "landscape" ? "الفيديو العرضي" : "الفيديو الطولي", size);
+  const shapeLabel = s === "landscape" ? "عرضي" : "طولي";
+  const heading = showTitle
+    ? (shapes.length > 1 ? `${title} — ${shapeLabel}` : title)
+    : (s === "landscape" ? "الفيديو العرضي" : "الفيديو الطولي");
+  h.append(heading, size);
   const v = document.createElement("video");
   v.src = url;
   v.controls = true;
@@ -729,12 +1202,11 @@ function showResultCards(cards, shapes) {
 
 $("newBtn").addEventListener("click", () => {
   clearResults();
+  state.audios = [];
   state.audio = null;
+  state.audioDuration = 0;
   $("title").value = "";
-  $("audioValue").textContent = "اضغط واختار تسجيل الدرس";
-  $("audioAction").textContent = "اختار";
-  $("pickAudio").classList.remove("is-set");
-  renderPreview();
+  renderAudioState();
   show("formView");
 });
 
@@ -757,7 +1229,7 @@ async function init() {
       if (res) {
         const name = decodeURIComponent(res.headers.get("x-name") || "تسجيل");
         const blob = await res.blob();
-        await setAudio(new File([blob], name, { type: blob.type }));
+        await setAudios([new File([blob], name, { type: blob.type })]);
         await cache.delete("shared-audio");
       }
       const imgRes = await cache.match("shared-image");
