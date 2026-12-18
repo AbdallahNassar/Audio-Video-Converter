@@ -6,8 +6,15 @@ import { FFmpeg } from "../vendor/ffmpeg/index.js";
 const CORE_URL = new URL("../vendor/core/ffmpeg-core.js", import.meta.url).href;
 const WASM_URL = new URL("../vendor/core/ffmpeg-core.wasm", import.meta.url).href;
 
-const FPS = 25;
-const SEG_SECONDS = 30; // one keyframe per 30 s keeps files small
+// Tunables: 30 fps x 10 s = 300 frames (Instagram/TikTok-safe 30 fps CFR, ~6.7x faster
+// than 25 fps x 30 s veryfast, 3x faster seeking, compact keyframes on 60-min lessons).
+export const ENGINE_OPTS = {
+  fps: 30,             // Instagram Reels floor is 30 fps; safe everywhere
+  segSeconds: 10,      // one keyframe per 10 s: fast seek + compact on long lessons
+  preset: "ultrafast", // fallback: "veryfast"
+  faststart: false,    // true rewrites the full MP4 a second time (2x peak MEMFS)
+};
+
 export const SIZES = {
   landscape: { w: 1920, h: 1080 },
   portrait: { w: 1080, h: 1920 },
@@ -15,27 +22,62 @@ export const SIZES = {
 
 let ff = null;
 let loading = null;
-let logSink = null;
-let progressSink = null;
+let loadingInst = null;
+const extraWorkers = new Set();
+const sinks = new WeakMap(); // per-instance { log, progress } so parallel workers never collide
 
 export function isLoaded() {
   return !!ff;
 }
 
+export async function isWasmCached() {
+  try {
+    if (!("caches" in self)) return false;
+    return !!(await caches.match(WASM_URL, { ignoreSearch: true }));
+  } catch {
+    return false;
+  }
+}
+
+function attachSinks(inst) {
+  const slot = { log: null, progress: null };
+  sinks.set(inst, slot);
+  inst.on("log", ({ message }) => slot.log && slot.log(message));
+  inst.on("progress", (p) => slot.progress && slot.progress(p));
+  return slot;
+}
+
+async function createLoadedWorker(onDownload) {
+  const inst = new FFmpeg();
+  attachSinks(inst);
+  // When already cached by the SW, pass WASM_URL directly so the browser can
+  // stream-compile without copying 32 MB into a JS Blob first.
+  const cached = await isWasmCached();
+  let wasmURL = WASM_URL;
+  let revoke = false;
+  if (!cached && onDownload) {
+    wasmURL = await fetchWithProgress(WASM_URL, onDownload);
+    revoke = true;
+  }
+  try {
+    await inst.load({ coreURL: CORE_URL, wasmURL });
+  } finally {
+    if (revoke) URL.revokeObjectURL(wasmURL);
+  }
+  return inst;
+}
+
 export async function load(onDownload) {
   if (ff) return ff;
   if (loading) return loading;
+  const token = {};
+  loadingInst = token;
   loading = (async () => {
-    const inst = new FFmpeg();
-    inst.on("log", ({ message }) => logSink && logSink(message));
-    inst.on("progress", (p) => progressSink && progressSink(p));
-    // Fetch the wasm ourselves so the first visit can show download progress.
-    const wasmURL = await fetchWithProgress(WASM_URL, onDownload);
-    try {
-      await inst.load({ coreURL: CORE_URL, wasmURL });
-    } finally {
-      // The 32 MB blob is only needed while the core is being compiled.
-      URL.revokeObjectURL(wasmURL);
+    const inst = await createLoadedWorker(onDownload);
+    // If cancel() was called while loading, discard this worker cleanly.
+    if (loadingInst !== token) {
+      inst.terminate();
+      throw new EngineError("cancelled");
     }
     ff = inst;
     return inst;
@@ -43,7 +85,10 @@ export async function load(onDownload) {
   try {
     return await loading;
   } finally {
-    loading = null;
+    if (loadingInst === token) {
+      loading = null;
+      loadingInst = null;
+    }
   }
 }
 
@@ -75,13 +120,14 @@ export class EngineError extends Error {
 }
 
 async function run(inst, args, { onTime, duration, probe = false } = {}) {
+  const slot = sinks.get(inst) || attachSinks(inst);
   const lines = [];
-  logSink = (m) => {
-    // Long encodes log thousands of lines; only the probe needs the whole text.
+  slot.log = (m) => {
+    // Long encodes log many lines; only the probe needs the whole text.
     if (!probe && lines.length >= 40) lines.shift();
     lines.push(m);
   };
-  progressSink = (p) => {
+  slot.progress = (p) => {
     if (!onTime || !duration) return;
     // p.time is in microseconds of output written
     const t = p.time / 1e6;
@@ -91,32 +137,96 @@ async function run(inst, args, { onTime, duration, probe = false } = {}) {
     const code = await inst.exec(args);
     return { code, log: lines.join("\n") };
   } finally {
-    logSink = null;
-    progressSink = null;
+    slot.log = null;
+    slot.progress = null;
   }
 }
 
-function parseProbe(log) {
+export function parseProbe(log) {
   const d = /Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(log);
   const duration = d ? +d[1] * 3600 + +d[2] * 60 + +d[3] : 0;
   const a = /Stream #\d+:\d+[^:]*: Audio: ([^\n]+)/.exec(log);
   const audioLine = a ? a[1] : "";
   const container = (/Input #0, ([^,]+)/.exec(log) || [])[1] || "";
+  const sr = /\b(\d+)\s*Hz\b/.exec(audioLine);
+  const sampleRate = sr ? Number(sr[1]) : 0;
   const isAacLc = /^aac \(LC\)/.test(audioLine);
   const mono = /\bmono\b/.test(audioLine);
-  return { duration, audioLine, container, isAacLc, mono, hasAudio: !!a };
+  return { duration, audioLine, container, sampleRate, isAacLc, mono, hasAudio: !!a };
+}
+
+function canRunParallelWorkers() {
+  // Two full 32 MB WASM instances + MEMFS can OOM 2-4 GB phones; gate on >= 6 GB RAM.
+  const mem = typeof navigator !== "undefined" && navigator.deviceMemory;
+  const cores = (typeof navigator !== "undefined" && navigator.hardwareConcurrency) || 2;
+  if (typeof mem === "number" && mem < 6) return false;
+  return cores >= 4;
+}
+
+async function encodeAndMuxShape(inst, work, shape, frame, audioPath, { duration, title, rawAdts, onStage, timings }) {
+  const { fps, segSeconds, preset, faststart } = ENGINE_OPTS;
+  const fPath = `${work}/${shape}.jpg`;
+  const segPath = `${work}/${shape}-seg.mp4`;
+  const outPath = `${work}/${shape}.mp4`;
+  await inst.writeFile(fPath, new Uint8Array(await frame.arrayBuffer()));
+  try {
+    onStage(`frame-${shape}`, 0);
+    let t0 = performance.now();
+    const seg = Math.min(segSeconds, Math.ceil(duration) + 1);
+    const segFrames = Math.max(1, seg * fps);
+    let r = await run(inst, [
+      // Frame JPEG is already rendered at exact SIZES[shape], so skip scale/pad.
+      "-hide_banner", "-loglevel", "warning", "-stats",
+      "-i", fPath,
+      "-vf", `format=yuv420p,loop=loop=${segFrames - 1}:size=1:start=0,setpts=N/${fps}/TB`,
+      "-r", String(fps), "-vsync", "cfr", "-c:v", "libx264", "-preset", preset, "-tune", "stillimage", "-crf", "27",
+      "-pix_fmt", "yuv420p", "-profile:v", "high", "-level", "4.0",
+      "-g", String(segFrames), "-keyint_min", String(segFrames), "-sc_threshold", "0", "-bf", "0",
+      "-an", segPath,
+    ], { duration: seg, onTime: (x) => onStage(`frame-${shape}`, x) });
+    timings[`frame-${shape}`] = Math.round(performance.now() - t0);
+    if (r.code !== 0) throw new EngineError("frame-failed", shape);
+    onStage(`frame-${shape}`, 1);
+
+    onStage(`mux-${shape}`, 0);
+    t0 = performance.now();
+    const muxArgs = [
+      "-hide_banner", "-loglevel", "warning", "-stats",
+      "-stream_loop", "-1", "-i", segPath, "-i", audioPath,
+      "-map", "0:v:0", "-map", "1:a:0", "-c", "copy", "-shortest",
+      ...(rawAdts ? ["-bsf:a", "aac_adtstoasc"] : []),
+      "-metadata", `title=${title || ""}`,
+      ...(faststart ? ["-movflags", "+faststart"] : []),
+      outPath,
+    ];
+    r = await run(inst, muxArgs, { duration, onTime: (x) => onStage(`mux-${shape}`, x) });
+    timings[`mux-${shape}`] = Math.round(performance.now() - t0);
+    if (r.code !== 0) throw new EngineError("mux-failed", shape);
+
+    const data = await inst.readFile(outPath);
+    return new Blob([data], { type: "video/mp4" });
+  } finally {
+    await inst.deleteFile(outPath).catch(() => {});
+    await inst.deleteFile(segPath).catch(() => {});
+    await inst.deleteFile(fPath).catch(() => {});
+  }
 }
 
 /**
  * @param {File} audio
- * @param {{landscape?: Blob, portrait?: Blob}} frames JPEG frames to use
+ * @param {{landscape?: Blob, portrait?: Blob}} frames JPEG frames sized to SIZES[shape]
+ * @param {string} title
  * @param {(stage: string, ratio: number) => void} onStage
- * @returns {Promise<{landscape?: Blob, portrait?: Blob, duration: number}>}
+ * @param {{onResult?: (shape: string, blob: Blob) => void}} [opts]
+ * @returns {Promise<{landscape?: Blob, portrait?: Blob, duration: number, timings: Record<string, number>}>}
  */
-export async function makeVideos(audio, frames, title, onStage) {
+export async function makeVideos(audio, frames, title, onStage, { onResult } = {}) {
   // Hold on to this instance: cancel() may clear the global one mid-run.
   const inst = ff;
   if (!inst) throw new EngineError("not-loaded");
+  const timings = {};
+  const tAll = performance.now();
+
   const job = String(Date.now());
   const inDir = `/in${job}`;
   const work = `/w${job}`;
@@ -128,65 +238,90 @@ export async function makeVideos(audio, frames, title, onStage) {
   const inPath = `${inDir}/audio`;
   const cleanup = [];
   try {
+    // Probe ONCE for both shapes.
     onStage("read", 0);
+    let t0 = performance.now();
     const probe = parseProbe((await run(inst, ["-hide_banner", "-i", inPath], { probe: true })).log);
+    timings.probe = Math.round(performance.now() - t0);
     if (!probe.hasAudio || !probe.duration) throw new EngineError("not-audio", probe.audioLine);
     onStage("read", 1);
 
-    // Copy AAC-LC as-is (instant). Anything else becomes AAC-LC once.
+    // Transcode non-AAC audio ONCE; share the result across both shapes.
     let audioPath = inPath;
     const copyable = probe.isAacLc && /mov|mp4|m4a|aac/.test(probe.container);
+    const rawAdts = copyable && probe.container === "aac";
     if (!copyable) {
       audioPath = `${work}/a.m4a`;
-      const { code } = await run(inst,
+      t0 = performance.now();
+      const arArgs = probe.sampleRate === 44100 || probe.sampleRate === 48000 ? [] : ["-ar", "44100"];
+      const { code } = await run(inst, [
+        "-hide_banner", "-loglevel", "warning", "-stats",
+        "-i", inPath, "-vn", "-map", "0:a:0",
         // aac_coder=fast: same size, about half the encode time of the default twoloop.
-        ["-hide_banner", "-i", inPath, "-vn", "-map", "0:a:0", "-c:a", "aac", "-aac_coder", "fast",
-         "-b:a", probe.mono ? "96k" : "128k", "-ac", probe.mono ? "1" : "2", "-ar", "44100", audioPath],
-        { duration: probe.duration, onTime: (r) => onStage("audio", r) },
-      );
+        "-c:a", "aac", "-aac_coder", "fast",
+        "-b:a", probe.mono ? "96k" : "128k",
+        "-ac", probe.mono ? "1" : "2",
+        ...arArgs,
+        audioPath,
+      ], { duration: probe.duration, onTime: (r) => onStage("audio", r) });
+      timings.audio = Math.round(performance.now() - t0);
       if (code !== 0) throw new EngineError("audio-failed");
       cleanup.push(audioPath);
+    } else {
+      timings.audio = 0;
     }
     onStage("audio", 1);
 
-    const out = { duration: probe.duration };
-    for (const shape of ["landscape", "portrait"]) {
-      const frame = frames[shape];
-      if (!frame) continue;
-      const { w, h } = SIZES[shape];
-      const fPath = `${work}/${shape}.jpg`;
-      const segPath = `${work}/${shape}-seg.mp4`;
-      const outPath = `${work}/${shape}.mp4`;
-      await inst.writeFile(fPath, new Uint8Array(await frame.arrayBuffer()));
-      cleanup.push(fPath, segPath);
-      onStage(`frame-${shape}`, 0);
-      const seg = Math.min(SEG_SECONDS, Math.ceil(probe.duration) + 1);
-      let r = await run(inst, [
-        // Decode + scale the picture once, then repeat it in memory (5x faster
-        // than -loop 1, which re-decodes the image for every frame).
-        "-hide_banner", "-i", fPath,
-        "-vf", `scale=${w}:${h}:force_original_aspect_ratio=decrease,pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2,setsar=1,` +
-          `format=yuv420p,loop=loop=${seg * FPS - 1}:size=1:start=0,setpts=N/${FPS}/TB`,
-        "-r", String(FPS), "-c:v", "libx264", "-preset", "veryfast", "-tune", "stillimage", "-crf", "27",
-        "-pix_fmt", "yuv420p", "-profile:v", "high", "-level", "4.0",
-        "-g", String(seg * FPS), "-keyint_min", String(seg * FPS), "-sc_threshold", "0", "-bf", "0",
-        "-an", segPath,
-      ], { duration: seg, onTime: (x) => onStage(`frame-${shape}`, x) });
-      if (r.code !== 0) throw new EngineError("frame-failed", shape);
-      onStage(`frame-${shape}`, 1);
+    const shapes = ["landscape", "portrait"].filter((s) => !!frames[s]);
+    const out = { duration: probe.duration, timings };
+    const shared = { duration: probe.duration, title, rawAdts, onStage, timings };
 
-      onStage(`mux-${shape}`, 0);
-      r = await run(inst, [
-        "-hide_banner", "-stream_loop", "-1", "-i", segPath, "-i", audioPath,
-        "-map", "0:v:0", "-map", "1:a:0", "-c", "copy", "-shortest",
-        "-metadata", `title=${title || ""}`, "-movflags", "+faststart", outPath,
-      ], { duration: probe.duration, onTime: (x) => onStage(`mux-${shape}`, x) });
-      if (r.code !== 0) throw new EngineError("mux-failed", shape);
-      const data = await inst.readFile(outPath);
-      await inst.deleteFile(outPath).catch(() => {});
-      out[shape] = new Blob([data], { type: "video/mp4" });
+    const deliver = (shape, blob) => {
+      if (onResult) onResult(shape, blob);
+      else out[shape] = blob;
       onStage(`mux-${shape}`, 1);
+    };
+
+    // Run landscape and portrait in parallel on devices with enough RAM/cores.
+    if (shapes.length === 2 && canRunParallelWorkers()) {
+      const encodedAudioBytes = copyable ? null : await inst.readFile(audioPath);
+      const runSecond = async () => {
+        const inst2 = await createLoadedWorker(null);
+        extraWorkers.add(inst2);
+        const w2 = `/w2${job}`;
+        const in2 = `/in2${job}`;
+        try {
+          await inst2.createDir(w2);
+          let a2Path;
+          if (copyable) {
+            await inst2.createDir(in2);
+            await inst2.mount("WORKERFS", { files: [new File([audio], "audio")] }, in2);
+            a2Path = `${in2}/audio`;
+          } else {
+            a2Path = `${w2}/a.m4a`;
+            await inst2.writeFile(a2Path, encodedAudioBytes);
+          }
+          const blob = await encodeAndMuxShape(inst2, w2, "portrait", frames.portrait, a2Path, shared);
+          deliver("portrait", blob);
+        } finally {
+          extraWorkers.delete(inst2);
+          inst2.terminate();
+        }
+      };
+      const runFirst = async () => {
+        const blob = await encodeAndMuxShape(inst, work, "landscape", frames.landscape, audioPath, shared);
+        deliver("landscape", blob);
+      };
+      await Promise.all([runFirst(), runSecond()]);
+    } else {
+      for (const shape of shapes) {
+        const blob = await encodeAndMuxShape(inst, work, shape, frames[shape], audioPath, shared);
+        deliver(shape, blob);
+      }
     }
+
+    timings.total = Math.round(performance.now() - tAll);
+    console.debug("[engine] timings (ms):", timings);
     return out;
   } finally {
     for (const p of cleanup) await inst.deleteFile(p).catch(() => {});
@@ -197,6 +332,12 @@ export async function makeVideos(audio, frames, title, onStage) {
 }
 
 export function cancel() {
+  loadingInst = null;
+  loading = null;
+  for (const w of extraWorkers) {
+    try { w.terminate(); } catch {}
+  }
+  extraWorkers.clear();
   if (ff) {
     ff.terminate();
     ff = null;

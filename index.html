@@ -23,13 +23,17 @@
 </head>
 <body>
 <header class="bar">
-  <span aria-hidden="true"></span>
-  <h1 class="brand">فيديو الدرس</h1>
-  <button class="theme-toggle" id="themeToggle" type="button" aria-label="غيّر الألوان">
-    <svg class="i i-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.5"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8"/></svg>
-    <svg class="i i-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/></svg>
-    <span id="themeLabel">نهاري</span>
-  </button>
+  <div class="bar-inner">
+    <span aria-hidden="true"></span>
+    <h1 class="brand">
+      <button type="button" class="brand-btn" id="homeBtn" aria-label="فيديو الدرس — الرجوع للرئيسية">فيديو الدرس</button>
+    </h1>
+    <button class="theme-toggle" id="themeToggle" type="button" aria-label="غيّر الألوان">
+      <svg class="i i-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.5"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8"/></svg>
+      <svg class="i i-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/></svg>
+      <span id="themeLabel">نهاري</span>
+    </button>
+  </div>
 </header>
 
 <main id="app">
@@ -68,7 +72,7 @@
       </span>
       <span class="row-action" id="audioAction">اختار</span>
     </button>
-    <input type="file" id="audioInput" accept="audio/*,.m4a,.mp3,.ogg,.opus,.amr,.wav,.aac,.wma,.flac" hidden>
+    <input type="file" id="audioInput" accept="audio/*,.m4a,.mp3,.ogg,.opus,.amr,.wav,.aac,.wma,.flac,.webm" hidden>
     <details class="alt-pick">
       <summary>الأسماء مش ظاهرة في شاشة اختيار الملفات؟</summary>
       <p>الشاشة دي بتاعة الموبايل نفسه، وبتطلع من غير أسماء في بعض موبايلات شاومي (HyperOS)، ومش من التطبيق. تقدر تستغنى عنها: افتح التسجيل من تطبيق التسجيلات أو مدير الملفات واضغط «مشاركة» واختار «فيديو الدرس»، وهيتفتح هنا جاهز. نفس الطريقة تنفع للصورة.</p>
@@ -125,6 +129,7 @@
     <div class="lattice" id="lattice" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="التقدم"></div>
     <p class="percent"><span id="percent">٠</span>٪</p>
     <ol class="steps" id="steps"></ol>
+    <div id="workResults" class="results" hidden></div>
     <p class="note">سيب الصفحة مفتوحة لحد ما يخلص. الملف مش بيترفع في أي حتة، كله على الموبايل ده.</p>
     <button type="button" class="btn btn-quiet" id="cancelBtn">إلغاء</button>
   </section>

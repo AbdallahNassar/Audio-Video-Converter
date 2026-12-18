@@ -109,6 +109,11 @@ $("themeToggle").addEventListener("click", () => {
 matchMedia("(prefers-color-scheme: light)").addEventListener?.("change", () => {
   if (!document.documentElement.dataset.theme) paintTheme();
 });
+$("homeBtn").addEventListener("click", () => {
+  // Never interrupt an active encode on an accidental title tap; use Cancel for that.
+  if (running) return;
+  show("formView");
+});
 
 /* ---------- helpers ---------- */
 function fmtDuration(sec) {
@@ -332,6 +337,7 @@ async function setAudio(file) {
       renderPreview();
     }
   }
+  warmEngine();
   const d = await audioDuration(file);
   if (state.audio === file && d) {
     state.audioDuration = d;
@@ -453,11 +459,11 @@ function buildSteps(shapes, firstTime) {
   const steps = [];
   if (firstTime) steps.push({ id: "download", label: "تجهيز الأداة", weight: 3 });
   steps.push({ id: "read", label: "قراءة التسجيل", weight: 0.3 });
-  steps.push({ id: "audio", label: "تجهيز الصوت", weight: 3 });
+  steps.push({ id: "audio", label: "تجهيز الصوت", weight: 4 });
   for (const s of shapes) {
     const n = s === "landscape" ? "العرضي" : "الطولي";
-    steps.push({ id: `frame-${s}`, label: `رسم صورة الفيديو ${n}`, weight: 3 });
-    steps.push({ id: `mux-${s}`, label: `تركيب الفيديو ${n}`, weight: 1 });
+    steps.push({ id: `frame-${s}`, label: `رسم صورة الفيديو ${n}`, weight: 2.5 });
+    steps.push({ id: `mux-${s}`, label: `تركيب الفيديو ${n}`, weight: 0.5 });
   }
   const total = steps.reduce((a, s) => a + s.weight, 0);
   const ol = $("steps");
@@ -504,11 +510,31 @@ async function keepAwake(on) {
     else if (!on && wakeLock) { await wakeLock.release(); wakeLock = null; }
   } catch {}
 }
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && running) keepAwake(true);
+});
 
 /* ---------- make ---------- */
 let engine = null;
+let engineModPromise = null;
+let wcAbort = null;
 let running = false;
 let job = 0; // bumps on every start and cancel, so a stale run cannot touch the screen
+
+function getEngine() {
+  engineModPromise = engineModPromise || import("./engine.js").then((m) => { engine = m; return m; });
+  return engineModPromise;
+}
+
+// Preload/compile the WASM core in the background while the user fills out the form.
+async function warmEngine({ onlyIfCached = false } = {}) {
+  try {
+    const mod = await getEngine();
+    if (mod.isLoaded()) return;
+    if (onlyIfCached && !(await mod.isWasmCached())) return;
+    mod.load().catch(() => {});
+  } catch {}
+}
 
 $("makeBtn").addEventListener("click", make);
 async function make() {
@@ -526,33 +552,85 @@ async function make() {
     return;
   }
   hint("");
+  clearResults();
   running = true;
   const my = ++job;
   const shapes = visibleShapes();
   buildLattice();
   setProgress(0);
   $("workTitle").textContent = "بنعمل الفيديو…";
+  $("workResults").hidden = true;
   show("workView");
   keepAwake(true);
 
-  try {
-    engine = engine || (await import("./engine.js"));
-    const firstTime = !engine.isLoaded();
-    const step = buildSteps(shapes, firstTime);
-    if (firstTime) {
-      step("download", 0);
-      await engine.load((r) => step("download", r * 0.97));
-      step("download", 1);
-    }
-    // Cancelled while the core was loading: do not start a job nobody wants.
+  const cards = new Map();
+  const onResult = (shape, blob) => {
     if (my !== job) return;
+    const card = buildResultCard(shape, blob, shapes, title);
+    cards.set(shape, card);
+    // In "both" mode, let the user save/share shape 1 immediately while shape 2 encodes.
+    if (shapes.length > 1 && cards.size < shapes.length) {
+      $("workResults").append(card);
+      $("workResults").hidden = false;
+      $("workTitle").textContent = shape === "landscape"
+        ? "الفيديو العرضي جاهز — بنكمّل الطولي…"
+        : "الفيديو الطولي جاهز — بنكمّل العرضي…";
+    }
+  };
+
+  try {
     const frames = {};
     const o = frameOptions(title, $("name").value.trim());
     for (const s of shapes) frames[s] = await renderJpeg({ ...o, pos: state.pos[s] }, SIZES[s].w, SIZES[s].h);
-    const out = await engine.makeVideos(state.audio, frames, title, (id, r) => { if (my === job) step(id, r); });
+    if (my !== job) return;
+
+    // Fast path: hardware WebCodecs + pure-JS mp4-muxer (zero 32 MB WASM load for M4A/AAC-LC).
+    let usedWebCodecs = false;
+    if (typeof VideoEncoder !== "undefined") {
+      try {
+        wcAbort = new AbortController();
+        const wcStep = buildSteps(shapes, false);
+        const { tryMakeVideosWebCodecs } = await import("./engine-webcodecs.js");
+        const wcOut = await tryMakeVideosWebCodecs(
+          state.audio,
+          frames,
+          (id, r) => { if (my === job) wcStep(id, r); },
+          { onResult, signal: wcAbort.signal },
+        );
+        usedWebCodecs = !!wcOut;
+      } catch (wcErr) {
+        if (my !== job || (wcAbort && wcAbort.signal.aborted)) return;
+        console.warn("[webcodecs] falling back to ffmpeg.wasm:", wcErr);
+        clearResults();
+        cards.clear();
+      } finally {
+        wcAbort = null;
+      }
+    }
+    if (my !== job) return;
+
+    if (!usedWebCodecs) {
+      const mod = await getEngine();
+      const firstTime = !mod.isLoaded();
+      const step = buildSteps(shapes, firstTime);
+      if (firstTime) {
+        step("download", 0);
+        await mod.load((r) => { if (my === job) step("download", r * 0.97); });
+        if (my !== job) return;
+        step("download", 1);
+      }
+      if (my !== job) return;
+      await mod.makeVideos(
+        state.audio,
+        frames,
+        title,
+        (id, r) => { if (my === job) step(id, r); },
+        { onResult },
+      );
+    }
     if (my !== job) return;
     setProgress(1);
-    showResults(out, shapes, title);
+    showResultCards(cards, shapes);
   } catch (err) {
     if (my === job) showError(err);
   } finally {
@@ -564,11 +642,13 @@ async function make() {
 }
 
 $("cancelBtn").addEventListener("click", () => {
-  if (!running || !engine) { show("formView"); return; }
+  if (!running) { show("formView"); return; }
   job++;
-  engine.cancel();
+  if (wcAbort) { wcAbort.abort(); wcAbort = null; }
+  if (engine) engine.cancel();
   running = false;
   keepAwake(false);
+  clearResults();
   show("formView");
   hint("اتلغى. تقدر تبدأ تاني وقت ما تحب.");
 });
@@ -587,44 +667,43 @@ $("retryBtn").addEventListener("click", () => show("formView"));
 
 // Finished videos can be 100+ MB each; let them go before the next one is made.
 function clearResults() {
-  for (const v of $("results").querySelectorAll("video")) { v.removeAttribute("src"); v.load(); }
+  for (const box of [$("results"), $("workResults")]) {
+    for (const v of box.querySelectorAll("video")) { v.removeAttribute("src"); v.load(); }
+    box.textContent = "";
+  }
+  $("workResults").hidden = true;
   for (const r of state.results) URL.revokeObjectURL(r.url);
   state.results = [];
-  $("results").textContent = "";
 }
 
-function showResults(out, shapes, title) {
-  clearResults();
-  const box = $("results");
-  for (const s of shapes) {
-    const blob = out[s];
-    if (!blob) continue;
-    const suffix = shapes.length > 1 ? (s === "landscape" ? " - عرضي" : " - طولي") : "";
-    const fileName = `${safeName(title)}${suffix}.mp4`;
-    const url = URL.createObjectURL(blob);
-    state.results.push({ url });
-    const file = new File([blob], fileName, { type: "video/mp4" });
+function buildResultCard(s, blob, shapes, title) {
+  const suffix = shapes.length > 1 ? (s === "landscape" ? " - عرضي" : " - طولي") : "";
+  const fileName = `${safeName(title)}${suffix}.mp4`;
+  const url = URL.createObjectURL(blob);
+  state.results.push({ url });
 
-    const card = document.createElement("article");
-    card.className = "result";
-    const h = document.createElement("h3");
-    const size = document.createElement("small");
-    size.textContent = ` (${fmtSize(blob.size)})`;
-    h.append(s === "landscape" ? "الفيديو العرضي" : "الفيديو الطولي", size);
-    const v = document.createElement("video");
-    v.src = url;
-    v.controls = true;
-    v.preload = "metadata";
-    v.playsInline = true;
-    const actions = document.createElement("div");
-    actions.className = "actions";
-    const save = document.createElement("a");
-    save.className = "btn btn-primary";
-    save.href = url;
-    save.download = fileName;
-    save.textContent = "حفظ على الموبايل";
-    actions.append(save);
-    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+  const card = document.createElement("article");
+  card.className = "result";
+  const h = document.createElement("h3");
+  const size = document.createElement("small");
+  size.textContent = ` (${fmtSize(blob.size)})`;
+  h.append(s === "landscape" ? "الفيديو العرضي" : "الفيديو الطولي", size);
+  const v = document.createElement("video");
+  v.src = url;
+  v.controls = true;
+  v.preload = "metadata";
+  v.playsInline = true;
+  const actions = document.createElement("div");
+  actions.className = "actions";
+  const save = document.createElement("a");
+  save.className = "btn btn-primary";
+  save.href = url;
+  save.download = fileName;
+  save.textContent = "حفظ على الموبايل";
+  actions.append(save);
+  if (typeof navigator.canShare === "function") {
+    const file = new File([blob], fileName, { type: "video/mp4" });
+    if (navigator.canShare({ files: [file] })) {
       const share = document.createElement("button");
       share.type = "button";
       share.className = "btn btn-quiet";
@@ -632,9 +711,19 @@ function showResults(out, shapes, title) {
       share.addEventListener("click", () => navigator.share({ files: [file], title }).catch(() => {}));
       actions.append(share);
     }
-    card.append(h, v, actions);
-    box.append(card);
   }
+  card.append(h, v, actions);
+  return card;
+}
+
+function showResultCards(cards, shapes) {
+  const box = $("results");
+  box.textContent = "";
+  for (const s of shapes) {
+    const card = cards.get(s);
+    if (card) box.append(card);
+  }
+  $("workResults").hidden = true;
   show("doneView");
 }
 
@@ -683,5 +772,8 @@ async function init() {
   // Offline support. Skipped on the local dev server so edits show up at once.
   const dev = location.hostname === "127.0.0.1" || location.hostname === "localhost";
   if ("serviceWorker" in navigator && !dev) navigator.serviceWorker.register("sw.js").catch(() => {});
+  // Compile already-cached WASM on idle (uses zero mobile data on first visit).
+  const idle = window.requestIdleCallback || ((fn) => setTimeout(fn, 800));
+  idle(() => warmEngine({ onlyIfCached: true }));
 }
 init();
