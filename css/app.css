@@ -152,13 +152,20 @@ body {
 :root[data-theme="light"] .bar { border-bottom-color: #b8913a; }
 @media (prefers-color-scheme: light) { :root:not([data-theme]) .bar { border-bottom-color: #b8913a; } }
 .brand {
+  /* centered in the bar, independent of the theme button */
+  position: absolute;
+  left: 50%;
+  top: calc(50% + env(safe-area-inset-top) / 2);
+  transform: translate(-50%, -50%);
   margin: 0;
   padding: 2px 14px;
-  font: 800 24px/1.4 "Almarai", system-ui, sans-serif;
+  white-space: nowrap;
+  font: 800 20px/1.4 "Almarai", system-ui, sans-serif;
   background: var(--bar-wood);
   border-radius: 4px;
 }
 .theme-toggle {
+  margin-inline-start: auto; /* stays on the left in RTL */
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -412,4 +419,13 @@ button.row:active { background: var(--surface-2); }
 }
 @media (min-width: 700px) {
   body { font-size: 17px; }
+}
+
+/* Narrow phones: keep the centered title clear of the theme button */
+@media (max-width: 380px) {
+  .bar { padding-inline: 12px; }
+  .theme-toggle { padding: 0 10px; gap: 4px; }
+}
+@media (max-width: 340px) {
+  .theme-toggle #themeLabel { display: none; }
 }
