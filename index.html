@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>فيديو الدرس</title>
+<meta name="description" content="حوّل تسجيل الدرس لفيديو ينفع ليوتيوب وفيسبوك وواتساب وتيك توك، على الموبايل ومن غير نت.">
+<meta name="theme-color" content="#1c1612" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#145a3a" media="(prefers-color-scheme: light)">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="css/app.css">
+<script>
+  // Apply the saved theme before first paint.
+  (function () {
+    try {
+      var t = localStorage.getItem("dv.theme");
+      if (t === "light" || t === "dark") document.documentElement.dataset.theme = t;
+    } catch (e) {}
+  })();
+</script>
+</head>
+<body>
+<header class="bar">
+  <h1 class="brand">فيديو الدرس</h1>
+  <button class="theme-toggle" id="themeToggle" type="button" aria-label="غيّر الألوان">
+    <svg class="i i-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.5"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8"/></svg>
+    <svg class="i i-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/></svg>
+    <span id="themeLabel">نهاري</span>
+  </button>
+</header>
+
+<main id="app">
+  <!-- FORM -->
+  <section id="formView" class="view" aria-label="تجهيز الفيديو">
+    <figure class="preview" id="preview" data-shape="landscape">
+      <div class="pv pv-landscape"><canvas id="pvLandscape" width="640" height="360" aria-label="شكل الفيديو العرضي" role="img"></canvas></div>
+      <div class="pv pv-portrait"><canvas id="pvPortrait" width="270" height="480" aria-label="شكل الفيديو الطولي" role="img"></canvas></div>
+      <figcaption>ده شكل الفيديو</figcaption>
+    </figure>
+
+    <button class="row" id="pickAudio" type="button">
+      <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2.5" width="6" height="12" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21.5M8.5 21.5h7"/></svg>
+      <span class="row-text">
+        <span class="row-label">التسجيل</span>
+        <span class="row-value" id="audioValue">اضغط واختار تسجيل الدرس</span>
+      </span>
+      <span class="row-action" id="audioAction">اختار</span>
+    </button>
+    <input type="file" id="audioInput" accept="audio/*,.m4a,.mp3,.ogg,.opus,.amr,.wav,.aac,.3gp,.wma,.flac" hidden>
+
+    <div class="row row-image">
+      <span class="thumb" id="imageThumb" aria-hidden="true"></span>
+      <span class="row-text">
+        <span class="row-label">الصورة</span>
+        <span class="row-value" id="imageValue">من غير صورة</span>
+      </span>
+      <span class="row-buttons">
+        <button type="button" class="link" id="pickImage">تغيير</button>
+        <button type="button" class="link" id="clearImage" hidden>شيلها</button>
+      </span>
+    </div>
+    <input type="file" id="imageInput" accept="image/*" hidden>
+
+    <label class="field">
+      <span class="field-label">عنوان الدرس</span>
+      <input type="text" id="title" autocomplete="off" enterkeyhint="done" placeholder="مثلًا: شرح الأربعين النووية، الحديث الثالث">
+    </label>
+
+    <fieldset class="choice">
+      <legend>الكلام اللي على الفيديو</legend>
+      <div class="seg" role="radiogroup">
+        <label><input type="radio" name="textMode" value="both"><span>العنوان والاسم</span></label>
+        <label><input type="radio" name="textMode" value="title"><span>العنوان بس</span></label>
+        <label><input type="radio" name="textMode" value="none"><span>من غير كلام</span></label>
+      </div>
+    </fieldset>
+
+    <label class="field" id="nameField">
+      <span class="field-label">اسم الشيخ <small>(بيتحفظ لكل مرة)</small></span>
+      <input type="text" id="name" autocomplete="off" enterkeyhint="done" placeholder="اكتب الاسم مرة واحدة">
+    </label>
+
+    <fieldset class="choice">
+      <legend>شكل الفيديو</legend>
+      <div class="seg seg-shape" role="radiogroup">
+        <label><input type="radio" name="shape" value="landscape"><span><b>عرضي</b><small>يوتيوب وفيسبوك</small></span></label>
+        <label><input type="radio" name="shape" value="portrait"><span><b>طولي</b><small>تيك توك وإنستجرام</small></span></label>
+        <label><input type="radio" name="shape" value="both"><span><b>الاتنين</b><small>فيديوهين</small></span></label>
+      </div>
+    </fieldset>
+
+    <p class="hint" id="formHint" role="status"></p>
+  </section>
+
+  <!-- WORKING -->
+  <section id="workView" class="view" hidden aria-label="جاري عمل الفيديو">
+    <h2 class="view-title" id="workTitle">بنعمل الفيديو…</h2>
+    <div class="lattice" id="lattice" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="التقدم"></div>
+    <p class="percent"><span id="percent">٠</span>٪</p>
+    <ol class="steps" id="steps"></ol>
+    <p class="note">سيب الصفحة مفتوحة لحد ما يخلص. الملف مش بيترفع في أي حتة، كله على الموبايل ده.</p>
+    <button type="button" class="btn btn-quiet" id="cancelBtn">إلغاء</button>
+  </section>
+
+  <!-- DONE -->
+  <section id="doneView" class="view" hidden aria-label="الفيديو جاهز">
+    <h2 class="view-title">الفيديو جاهز</h2>
+    <div id="results" class="results"></div>
+    <p class="note">بعد الحفظ، الفيديو هتلاقيه في «التنزيلات». تقدر ترفعه من تطبيق يوتيوب أو فيسبوك أو أي تطبيق تاني.</p>
+    <button type="button" class="btn btn-quiet" id="newBtn">فيديو جديد</button>
+  </section>
+
+  <!-- ERROR -->
+  <section id="errorView" class="view" hidden aria-label="حصلت مشكلة">
+    <h2 class="view-title">الفيديو ماتعملش</h2>
+    <p class="error-text" id="errorText"></p>
+    <button type="button" class="btn btn-quiet" id="retryBtn">ارجع وجرّب تاني</button>
+  </section>
+</main>
+
+<footer class="dock" id="dock">
+  <button type="button" class="btn btn-make" id="makeBtn">
+    <span>اعمل الفيديو</span>
+  </button>
+</footer>
+
+<script type="module" src="js/app.js"></script>
+</body>
+</html>

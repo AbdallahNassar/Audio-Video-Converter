@@ -1,0 +1,27 @@
+{
+  "name": "فيديو الدرس",
+  "short_name": "فيديو الدرس",
+  "description": "حوّل تسجيل الدرس لفيديو ينفع لكل المنصات.",
+  "lang": "ar",
+  "dir": "rtl",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#1c1612",
+  "theme_color": "#1c1612",
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "share_target": {
+    "action": "./share",
+    "method": "POST",
+    "enctype": "multipart/form-data",
+    "params": {
+      "files": [
+        { "name": "audio", "accept": ["audio/*", ".m4a", ".mp3", ".ogg", ".opus", ".amr", ".wav", ".aac", ".3gp"] }
+      ]
+    }
+  }
+}
