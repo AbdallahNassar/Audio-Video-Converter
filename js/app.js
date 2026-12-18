@@ -350,16 +350,20 @@ $("name").value = prefs.get("name", "");
 $("name").addEventListener("input", () => { prefs.set("name", $("name").value); renderPreview(); });
 $("title").addEventListener("input", () => { renderPreview(); hint(""); });
 
-$("pickAudio").addEventListener("click", () => $("audioInput").click());
+$("pickAudio").addEventListener("click", () => {
+  $("audioInput").value = "";
+  $("audioInput").click();
+});
 $("audioInput").addEventListener("change", async () => {
   const files = $("audioInput").files ? [...$("audioInput").files] : [];
-  $("audioInput").value = "";
   if (files.length) await setAudios(files);
 });
-$("pickFolder").addEventListener("click", () => $("folderInput").click());
+$("pickFolder").addEventListener("click", () => {
+  $("folderInput").value = "";
+  $("folderInput").click();
+});
 $("folderInput").addEventListener("change", async () => {
   const files = $("folderInput").files ? [...$("folderInput").files] : [];
-  $("folderInput").value = "";
   if (files.length) await setAudios(files, { fromFolder: true });
 });
 $("clearAudios").addEventListener("click", () => {
@@ -376,7 +380,7 @@ async function setAudios(files, { fromFolder = false } = {}) {
     return;
   }
   const ordered = valid.length > 1 ? sortFilesNaturally(valid) : valid;
-  state.audios = ordered.map((file) => ({ file, title: titleFromFile(file) }));
+  state.audios = ordered.map((file) => ({ file, title: titleFromFile(file), shape: null }));
   state.audio = state.audios[0].file;
   state.audioDuration = 0;
   hint("");
@@ -431,18 +435,134 @@ async function renderAudioState() {
   $("titleField").hidden = true;
   $("makeBtnLabel").textContent = `اعمل ${AR.format(count)} فيديوهات`;
 
+  const SHAPE_NAMES = { landscape: "عرضي", portrait: "طولي", both: "الاتنين" };
+  const PENCIL_SVG = '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>';
+  const CHECK_SVG = '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 13l4 4L19 7"/></svg>';
+  const SHAPE_SVG = '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="12" height="10" rx="2"/><rect x="14" y="9" width="7" height="11" rx="1.5"/></svg>';
+
   const list = $("batchList");
   list.textContent = "";
+  let openPanel = null;
+  let openBtn = null;
+
   state.audios.forEach((entry, idx) => {
     const li = document.createElement("li");
     li.className = "batch-item";
+
+    const row = document.createElement("div");
+    row.className = "batch-row";
+
     const num = document.createElement("span");
     num.className = "batch-idx";
     num.textContent = AR.format(idx + 1);
+
     const name = document.createElement("span");
     name.className = "batch-name";
     name.textContent = entry.title;
     name.title = entry.file.name;
+
+    const tag = document.createElement("span");
+    tag.className = "batch-shape-tag";
+    tag.hidden = !entry.shape;
+    tag.textContent = entry.shape ? SHAPE_NAMES[entry.shape] : "";
+
+    const actions = document.createElement("div");
+    actions.className = "batch-actions";
+
+    // Inline pencil edit button
+    const editBtn = document.createElement("button");
+    editBtn.type = "button";
+    editBtn.className = "batch-icon-btn";
+    editBtn.setAttribute("aria-label", `تعديل اسم ${entry.title}`);
+    editBtn.innerHTML = PENCIL_SVG;
+    let editing = false;
+    editBtn.addEventListener("click", () => {
+      if (editing) return;
+      editing = true;
+      editBtn.innerHTML = CHECK_SVG;
+      editBtn.classList.add("is-active");
+      const inp = document.createElement("input");
+      inp.type = "text";
+      inp.className = "batch-input";
+      inp.value = entry.title;
+      inp.enterKeyHint = "done";
+      inp.setAttribute("aria-label", "اسم الفيديو الناتج");
+      name.replaceWith(inp);
+      inp.focus();
+      inp.select();
+      const commit = () => {
+        if (!editing) return;
+        editing = false;
+        const val = inp.value.trim();
+        if (val) entry.title = val;
+        name.textContent = entry.title;
+        editBtn.setAttribute("aria-label", `تعديل اسم ${entry.title}`);
+        editBtn.innerHTML = PENCIL_SVG;
+        editBtn.classList.remove("is-active");
+        inp.replaceWith(name);
+        if (idx === 0) renderPreview();
+      };
+      inp.addEventListener("blur", commit);
+      inp.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") { e.preventDefault(); commit(); }
+        else if (e.key === "Escape") { inp.value = entry.title; commit(); }
+      });
+    });
+
+    // Per-item shape override toggle button + collapsible drawer
+    const shapeBtn = document.createElement("button");
+    shapeBtn.type = "button";
+    shapeBtn.className = "batch-icon-btn" + (entry.shape ? " is-active" : "");
+    shapeBtn.setAttribute("aria-label", `شكل فيديو ${entry.title}`);
+    shapeBtn.setAttribute("aria-expanded", "false");
+    shapeBtn.innerHTML = SHAPE_SVG;
+
+    const panel = document.createElement("div");
+    panel.className = "batch-shape-panel";
+    panel.hidden = true;
+    const seg = document.createElement("div");
+    seg.className = "batch-seg";
+    const opts = [
+      { v: null, label: "الأساسي" },
+      { v: "landscape", label: "عرضي" },
+      { v: "portrait", label: "طولي" },
+      { v: "both", label: "الاتنين" },
+    ];
+    const segBtns = opts.map((o) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = o.label;
+      b.classList.toggle("is-on", entry.shape === o.v);
+      b.addEventListener("click", () => {
+        entry.shape = o.v;
+        for (const sb of segBtns) sb.classList.toggle("is-on", sb === b);
+        tag.hidden = !entry.shape;
+        tag.textContent = entry.shape ? SHAPE_NAMES[entry.shape] : "";
+        shapeBtn.classList.toggle("is-active", !panel.hidden || !!entry.shape);
+      });
+      return b;
+    });
+    seg.append(...segBtns);
+    panel.append(seg);
+
+    shapeBtn.addEventListener("click", () => {
+      const willOpen = panel.hidden;
+      if (openPanel && openPanel !== panel) {
+        openPanel.hidden = true;
+        if (openBtn) {
+          openBtn.setAttribute("aria-expanded", "false");
+          const prevIdx = Number(openBtn.dataset.idx);
+          openBtn.classList.toggle("is-active", !!(state.audios[prevIdx] && state.audios[prevIdx].shape));
+        }
+      }
+      panel.hidden = !willOpen;
+      shapeBtn.setAttribute("aria-expanded", String(willOpen));
+      shapeBtn.classList.toggle("is-active", willOpen || !!entry.shape);
+      openPanel = willOpen ? panel : null;
+      openBtn = willOpen ? shapeBtn : null;
+    });
+    shapeBtn.dataset.idx = String(idx);
+
     const rm = document.createElement("button");
     rm.type = "button";
     rm.className = "batch-rm";
@@ -452,7 +572,10 @@ async function renderAudioState() {
       state.audios.splice(idx, 1);
       renderAudioState();
     });
-    li.append(num, name, rm);
+
+    actions.append(editBtn, shapeBtn, rm);
+    row.append(num, name, tag, actions);
+    li.append(row, panel);
     list.append(li);
   });
   renderPreview();
@@ -880,10 +1003,14 @@ async function runBatch(my, shapes) {
   $("batchQueue").textContent = "";
 
   const items = state.audios.map((entry, idx) => {
+    const itemShapes = entry.shape
+      ? (entry.shape === "both" ? ["landscape", "portrait"] : [entry.shape])
+      : shapes;
     const item = {
       idx,
       file: entry.file,
       title: entry.title,
+      shapes: itemShapes,
       status: "queued",
       progress: 0,
       stage: "",
@@ -910,10 +1037,16 @@ async function runBatch(my, shapes) {
       else if (it.status === "working") activeCount++;
     }
     setProgress(sum / items.length);
-    const parts = [];
-    if (activeCount) parts.push(`شغّال على ${AR.format(activeCount)}`);
-    parts.push(`خلص ${AR.format(doneCount)} من ${AR.format(total)}`);
-    $("batchStatus").textContent = parts.join(" · ");
+    const statusEl = $("batchStatus");
+    statusEl.textContent = "";
+    if (activeCount) {
+      const l1 = document.createElement("span");
+      l1.textContent = `شغّال دلوقتي على ${AR.format(activeCount)} من ${AR.format(total)}`;
+      statusEl.append(l1);
+    }
+    const l2 = document.createElement("span");
+    l2.textContent = `خلص ${AR.format(doneCount)} من ${AR.format(total)}`;
+    statusEl.append(l2);
   };
   const schedulePaint = () => {
     if (!uiQueued) {
@@ -923,15 +1056,20 @@ async function runBatch(my, shapes) {
   };
   paintBatch();
 
-  // Share rendered JPEG frames across the whole batch when there is no text on the image.
+  // Share rendered JPEG frames by shape across the whole batch when there is no text on the image.
   const speakerName = $("name").value.trim();
-  let sharedFrames = null;
-  if (state.textMode === "none") {
-    sharedFrames = {};
+  const sharedFrameCache = {};
+  const getSharedFrames = async (itemShapes) => {
+    const out = {};
     const o = frameOptions("", "");
-    for (const s of shapes) sharedFrames[s] = await renderJpeg({ ...o, pos: state.pos[s] }, SIZES[s].w, SIZES[s].h);
-    if (my !== job) return;
-  }
+    for (const sh of itemShapes) {
+      if (!sharedFrameCache[sh]) {
+        sharedFrameCache[sh] = await renderJpeg({ ...o, pos: state.pos[sh] }, SIZES[sh].w, SIZES[sh].h);
+      }
+      out[sh] = sharedFrameCache[sh];
+    }
+    return out;
+  };
 
   const hasWebCodecs = typeof VideoEncoder !== "undefined";
   const allM4a = items.every((it) => M4A_EXT.test(it.file.name));
@@ -968,12 +1106,14 @@ async function runBatch(my, shapes) {
       schedulePaint();
 
       try {
-        let frames = sharedFrames;
-        if (!frames) {
+        let frames;
+        if (state.textMode === "none") {
+          frames = await getSharedFrames(item.shapes);
+        } else {
           frames = {};
           const o = frameOptions(item.title, speakerName);
-          for (const s of shapes) {
-            frames[s] = await renderJpeg({ ...o, pos: state.pos[s] }, SIZES[s].w, SIZES[s].h);
+          for (const sh of item.shapes) {
+            frames[sh] = await renderJpeg({ ...o, pos: state.pos[sh] }, SIZES[sh].w, SIZES[sh].h);
           }
         }
         if (my !== job) return;
@@ -987,7 +1127,7 @@ async function runBatch(my, shapes) {
             item.stages.set("audio", 1);
           }
           item.stages.set(stageId, Math.max(item.stages.get(stageId) ?? 0, r));
-          item.progress = calcItemProgress(item.stages, shapes);
+          item.progress = calcItemProgress(item.stages, item.shapes);
           const pct = Math.round(item.progress * 100);
           item.el.stageEl.textContent = STAGE_LABELS[stageId] || "شغّال…";
           item.el.pctEl.textContent = `${AR.format(pct)}٪`;
@@ -997,7 +1137,7 @@ async function runBatch(my, shapes) {
 
         const onItemResult = (shape, blob) => {
           if (my !== job) return;
-          appendQuickSaveButtons(item, shape, blob, shapes);
+          appendQuickSaveButtons(item, shape, blob, item.shapes);
         };
 
         let usedWebCodecs = false;
@@ -1078,7 +1218,7 @@ async function runBatch(my, shapes) {
   for (const it of succeeded) {
     for (const out of it.outputs) {
       allDownloads.push({ url: out.url, fileName: out.fileName });
-      box.append(buildResultCard(out.shape, out.blob, shapes, it.title, {
+      box.append(buildResultCard(out.shape, out.blob, it.shapes, it.title, {
         existingUrl: out.url,
         showTitle: true,
       }));

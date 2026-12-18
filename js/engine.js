@@ -189,7 +189,40 @@ export function parseProbe(log) {
   return { duration, audioLine, container, sampleRate, isAacLc, mono, hasAudio: !!a };
 }
 
-async function encodeAudioParallel(inst, audio, inPath, work, probe, onStage) {
+
+function fileExt(file) {
+  const m = file && file.name && /\.([a-z0-9]{2,5})$/i.exec(file.name);
+  return m ? `.${m[1].toLowerCase()}` : "";
+}
+
+// Mount audio via WORKERFS (zero-copy) when safe, or write directly to MEMFS.
+// On iOS Safari, files from <input webkitdirectory> often fail FileReaderSync inside a Worker,
+// causing WORKERFS to read 0 bytes and ffmpeg to report "not-audio".
+async function stageAudio(inst, audio, work, inDir, cachedBytes) {
+  const ext = fileExt(audio);
+  const memPath = `${work}/in${ext}`;
+  if (cachedBytes) {
+    await inst.writeFile(memPath, cachedBytes);
+    return { path: memPath, mounted: false, memPath, bytes: cachedBytes };
+  }
+  const fromFolder = Boolean(audio && audio.webkitRelativePath);
+  if (fromFolder && audio.size <= 120 * 1024 * 1024) {
+    const bytes = new Uint8Array(await audio.arrayBuffer());
+    await inst.writeFile(memPath, bytes);
+    return { path: memPath, mounted: false, memPath, bytes };
+  }
+  try {
+    await inst.createDir(inDir);
+    await inst.mount("WORKERFS", { files: [new File([audio], `audio${ext}`, { type: audio.type || "" })] }, inDir);
+    return { path: `${inDir}/audio${ext}`, mounted: true, memPath: null, bytes: null };
+  } catch {
+    const bytes = new Uint8Array(await audio.arrayBuffer());
+    await inst.writeFile(memPath, bytes);
+    return { path: memPath, mounted: false, memPath, bytes };
+  }
+}
+
+async function encodeAudioParallel(inst, audio, inPath, work, probe, onStage, cachedBytes) {
   const mid = (probe.duration / 2).toFixed(3);
   const halfDur = probe.duration / 2;
   const arArgs = probe.sampleRate === 44100 || probe.sampleRate === 48000 ? [] : ["-ar", "44100"];
@@ -212,15 +245,14 @@ async function encodeAudioParallel(inst, audio, inPath, work, probe, onStage) {
   let p2Bytes = null;
   try {
     await inst2.createDir(w2);
-    await inst2.createDir(in2);
-    await inst2.mount("WORKERFS", { files: [new File([audio], "audio")] }, in2);
+    const staged2 = await stageAudio(inst2, audio, w2, in2, cachedBytes);
 
     const [r1, r2] = await Promise.all([
       run(inst, ["-i", inPath, "-t", mid, ...common, `${work}/p1.m4a`], {
         duration: halfDur,
         onTime: (x) => { p1 = x; report(); },
       }),
-      run(inst2, ["-ss", mid, "-i", `${in2}/audio`, ...common, `${w2}/p2.m4a`], {
+      run(inst2, ["-ss", mid, "-i", staged2.path, ...common, `${w2}/p2.m4a`], {
         duration: halfDur,
         onTime: (x) => { p2 = x; report(); },
       }),
@@ -229,6 +261,7 @@ async function encodeAudioParallel(inst, audio, inPath, work, probe, onStage) {
     p2Bytes = await inst2.readFile(`${w2}/p2.m4a`);
   } finally {
     await inst2.deleteFile(`${w2}/p2.m4a`).catch(() => {});
+    await inst2.deleteFile(`${w2}/in${fileExt(audio)}`).catch(() => {});
     await inst2.unmount(in2).catch(() => {});
     await inst2.deleteDir(in2).catch(() => {});
     await inst2.deleteDir(w2).catch(() => {});
@@ -314,14 +347,25 @@ export async function makeVideos(audio, frames, title, onStage, { onResult, allo
   const inDir = `/in${job}`;
   const work = `/w${job}`;
   await inst.createDir(work);
-  await inst.createDir(inDir);
-  await inst.mount("WORKERFS", { files: [new File([audio], "audio")] }, inDir);
-  const inPath = `${inDir}/audio`;
+  let staged = await stageAudio(inst, audio, work, inDir, null);
+  let inPath = staged.path;
   const cleanup = [];
+  if (staged.memPath) cleanup.push(staged.memPath);
   try {
     onStage("read", 0);
     let t0 = performance.now();
-    const probe = parseProbe((await run(inst, ["-hide_banner", "-i", inPath], { probe: true })).log);
+    let probe = parseProbe((await run(inst, ["-hide_banner", "-i", inPath], { probe: true })).log);
+    // Fallback: if WORKERFS failed silently (e.g. iOS Safari security-scoped files),
+    // read bytes on the main thread into MEMFS and re-probe once.
+    if ((!probe.hasAudio || !probe.duration) && staged.mounted && audio.size <= 150 * 1024 * 1024) {
+      const bytes = new Uint8Array(await audio.arrayBuffer());
+      const memPath = `${work}/in${fileExt(audio)}`;
+      await inst.writeFile(memPath, bytes);
+      staged = { path: memPath, mounted: false, memPath, bytes };
+      inPath = memPath;
+      cleanup.push(memPath);
+      probe = parseProbe((await run(inst, ["-hide_banner", "-i", inPath], { probe: true })).log);
+    }
     timings.probe = Math.round(performance.now() - t0);
     if (!probe.hasAudio || !probe.duration) throw new EngineError("not-audio", probe.audioLine);
     onStage("read", 1);
@@ -333,7 +377,7 @@ export async function makeVideos(audio, frames, title, onStage, { onResult, allo
       t0 = performance.now();
       // For long single-file MP3/Opus/WAV (>= 3 min) on capable devices, split audio across 2 workers.
       if (allowParallelSubtasks && canRunParallelWorkers() && probe.duration >= 180) {
-        audioPath = await encodeAudioParallel(inst, audio, inPath, work, probe, onStage);
+        audioPath = await encodeAudioParallel(inst, audio, inPath, work, probe, onStage, staged.bytes);
       } else {
         audioPath = `${work}/a.m4a`;
         const arArgs = probe.sampleRate === 44100 || probe.sampleRate === 48000 ? [] : ["-ar", "44100"];
@@ -375,9 +419,8 @@ export async function makeVideos(audio, frames, title, onStage, { onResult, allo
           await inst2.createDir(w2);
           let a2Path;
           if (copyable) {
-            await inst2.createDir(in2);
-            await inst2.mount("WORKERFS", { files: [new File([audio], "audio")] }, in2);
-            a2Path = `${in2}/audio`;
+            const s2 = await stageAudio(inst2, audio, w2, in2, staged.bytes);
+            a2Path = s2.path;
           } else {
             a2Path = `${w2}/a.m4a`;
             await inst2.writeFile(a2Path, encodedAudioBytes);
@@ -386,6 +429,7 @@ export async function makeVideos(audio, frames, title, onStage, { onResult, allo
           deliver("portrait", blob);
         } finally {
           await inst2.deleteFile(`${w2}/a.m4a`).catch(() => {});
+          await inst2.deleteFile(`${w2}/in${fileExt(audio)}`).catch(() => {});
           await inst2.unmount(in2).catch(() => {});
           await inst2.deleteDir(in2).catch(() => {});
           await inst2.deleteDir(w2).catch(() => {});
