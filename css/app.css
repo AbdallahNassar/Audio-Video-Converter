@@ -271,6 +271,8 @@ button.row:active { background: var(--surface-2); }
 
 /* Segmented choices */
 .choice { margin: 0; padding: 0; border: 0; display: flex; flex-direction: column; gap: 6px; }
+/* legend is not a flex item, so give it the same 6px the field labels get */
+.choice legend { margin-bottom: 6px; }
 .seg {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
