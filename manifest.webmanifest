@@ -20,7 +20,8 @@
     "enctype": "multipart/form-data",
     "params": {
       "files": [
-        { "name": "audio", "accept": ["audio/*", ".m4a", ".mp3", ".ogg", ".opus", ".amr", ".wav", ".aac", ".3gp"] }
+        { "name": "audio", "accept": ["audio/*", ".m4a", ".mp3", ".ogg", ".opus", ".amr", ".wav", ".aac", ".3gp"] },
+        { "name": "image", "accept": ["image/*"] }
       ]
     }
   }

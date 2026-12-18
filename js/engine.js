@@ -31,7 +31,12 @@ export async function load(onDownload) {
     inst.on("progress", (p) => progressSink && progressSink(p));
     // Fetch the wasm ourselves so the first visit can show download progress.
     const wasmURL = await fetchWithProgress(WASM_URL, onDownload);
-    await inst.load({ coreURL: CORE_URL, wasmURL });
+    try {
+      await inst.load({ coreURL: CORE_URL, wasmURL });
+    } finally {
+      // The 32 MB blob is only needed while the core is being compiled.
+      URL.revokeObjectURL(wasmURL);
+    }
     ff = inst;
     return inst;
   })();
@@ -69,9 +74,13 @@ export class EngineError extends Error {
   }
 }
 
-async function run(args, { onTime, duration } = {}) {
+async function run(inst, args, { onTime, duration, probe = false } = {}) {
   const lines = [];
-  logSink = (m) => lines.push(m);
+  logSink = (m) => {
+    // Long encodes log thousands of lines; only the probe needs the whole text.
+    if (!probe && lines.length >= 40) lines.shift();
+    lines.push(m);
+  };
   progressSink = (p) => {
     if (!onTime || !duration) return;
     // p.time is in microseconds of output written
@@ -79,7 +88,7 @@ async function run(args, { onTime, duration } = {}) {
     if (t > 0) onTime(Math.min(1, t / duration));
   };
   try {
-    const code = await ff.exec(args);
+    const code = await inst.exec(args);
     return { code, log: lines.join("\n") };
   } finally {
     logSink = null;
@@ -105,20 +114,22 @@ function parseProbe(log) {
  * @returns {Promise<{landscape?: Blob, portrait?: Blob, duration: number}>}
  */
 export async function makeVideos(audio, frames, title, onStage) {
-  if (!ff) throw new EngineError("not-loaded");
+  // Hold on to this instance: cancel() may clear the global one mid-run.
+  const inst = ff;
+  if (!inst) throw new EngineError("not-loaded");
   const job = String(Date.now());
   const inDir = `/in${job}`;
   const work = `/w${job}`;
-  await ff.createDir(work);
-  await ff.createDir(inDir);
+  await inst.createDir(work);
+  await inst.createDir(inDir);
   // WORKERFS reads the file lazily from disk instead of copying it into memory.
   const src = new File([audio], "audio");
-  await ff.mount("WORKERFS", { files: [src] }, inDir);
+  await inst.mount("WORKERFS", { files: [src] }, inDir);
   const inPath = `${inDir}/audio`;
   const cleanup = [];
   try {
     onStage("read", 0);
-    const probe = parseProbe((await run(["-hide_banner", "-i", inPath])).log);
+    const probe = parseProbe((await run(inst, ["-hide_banner", "-i", inPath], { probe: true })).log);
     if (!probe.hasAudio || !probe.duration) throw new EngineError("not-audio", probe.audioLine);
     onStage("read", 1);
 
@@ -127,8 +138,9 @@ export async function makeVideos(audio, frames, title, onStage) {
     const copyable = probe.isAacLc && /mov|mp4|m4a|aac/.test(probe.container);
     if (!copyable) {
       audioPath = `${work}/a.m4a`;
-      const { code } = await run(
-        ["-hide_banner", "-i", inPath, "-vn", "-map", "0:a:0", "-c:a", "aac",
+      const { code } = await run(inst,
+        // aac_coder=fast: same size, about half the encode time of the default twoloop.
+        ["-hide_banner", "-i", inPath, "-vn", "-map", "0:a:0", "-c:a", "aac", "-aac_coder", "fast",
          "-b:a", probe.mono ? "96k" : "128k", "-ac", probe.mono ? "1" : "2", "-ar", "44100", audioPath],
         { duration: probe.duration, onTime: (r) => onStage("audio", r) },
       );
@@ -145,11 +157,11 @@ export async function makeVideos(audio, frames, title, onStage) {
       const fPath = `${work}/${shape}.jpg`;
       const segPath = `${work}/${shape}-seg.mp4`;
       const outPath = `${work}/${shape}.mp4`;
-      await ff.writeFile(fPath, new Uint8Array(await frame.arrayBuffer()));
+      await inst.writeFile(fPath, new Uint8Array(await frame.arrayBuffer()));
       cleanup.push(fPath, segPath);
       onStage(`frame-${shape}`, 0);
       const seg = Math.min(SEG_SECONDS, Math.ceil(probe.duration) + 1);
-      let r = await run([
+      let r = await run(inst, [
         // Decode + scale the picture once, then repeat it in memory (5x faster
         // than -loop 1, which re-decodes the image for every frame).
         "-hide_banner", "-i", fPath,
@@ -164,23 +176,23 @@ export async function makeVideos(audio, frames, title, onStage) {
       onStage(`frame-${shape}`, 1);
 
       onStage(`mux-${shape}`, 0);
-      r = await run([
+      r = await run(inst, [
         "-hide_banner", "-stream_loop", "-1", "-i", segPath, "-i", audioPath,
         "-map", "0:v:0", "-map", "1:a:0", "-c", "copy", "-shortest",
         "-metadata", `title=${title || ""}`, "-movflags", "+faststart", outPath,
       ], { duration: probe.duration, onTime: (x) => onStage(`mux-${shape}`, x) });
       if (r.code !== 0) throw new EngineError("mux-failed", shape);
-      const data = await ff.readFile(outPath);
-      await ff.deleteFile(outPath).catch(() => {});
+      const data = await inst.readFile(outPath);
+      await inst.deleteFile(outPath).catch(() => {});
       out[shape] = new Blob([data], { type: "video/mp4" });
       onStage(`mux-${shape}`, 1);
     }
     return out;
   } finally {
-    for (const p of cleanup) await ff.deleteFile(p).catch(() => {});
-    await ff.unmount(inDir).catch(() => {});
-    await ff.deleteDir(inDir).catch(() => {});
-    await ff.deleteDir(work).catch(() => {});
+    for (const p of cleanup) await inst.deleteFile(p).catch(() => {});
+    await inst.unmount(inDir).catch(() => {});
+    await inst.deleteDir(inDir).catch(() => {});
+    await inst.deleteDir(work).catch(() => {});
   }
 }
 

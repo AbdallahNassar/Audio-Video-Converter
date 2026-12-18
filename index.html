@@ -23,6 +23,7 @@
 </head>
 <body>
 <header class="bar">
+  <span aria-hidden="true"></span>
   <h1 class="brand">فيديو الدرس</h1>
   <button class="theme-toggle" id="themeToggle" type="button" aria-label="غيّر الألوان">
     <svg class="i i-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.5"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8"/></svg>
@@ -37,8 +38,27 @@
     <figure class="preview" id="preview" data-shape="landscape">
       <div class="pv pv-landscape"><canvas id="pvLandscape" width="640" height="360" aria-label="شكل الفيديو العرضي" role="img"></canvas></div>
       <div class="pv pv-portrait"><canvas id="pvPortrait" width="270" height="480" aria-label="شكل الفيديو الطولي" role="img"></canvas></div>
-      <figcaption>ده شكل الفيديو</figcaption>
+      <figcaption id="previewNote">ده شكل الفيديو</figcaption>
     </figure>
+
+    <div class="move" id="moveBox" hidden>
+      <span class="field-label" id="moveLabel">مكان الكلام على الصورة</span>
+      <div class="move-row" role="group" aria-labelledby="moveLabel">
+        <button type="button" class="move-btn" data-dx="0" data-dy="-1" aria-label="فوق">
+          <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+        </button>
+        <button type="button" class="move-btn" data-dx="0" data-dy="1" aria-label="تحت">
+          <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M19 12l-7 7-7-7"/></svg>
+        </button>
+        <button type="button" class="move-btn" data-dx="1" data-dy="0" aria-label="يمين">
+          <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5l7 7-7 7"/></svg>
+        </button>
+        <button type="button" class="move-btn" data-dx="-1" data-dy="0" aria-label="شمال">
+          <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5M12 19l-7-7 7-7"/></svg>
+        </button>
+        <button type="button" class="link move-reset" id="resetPos">رجّع مكانه</button>
+      </div>
+    </div>
 
     <button class="row" id="pickAudio" type="button">
       <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2.5" width="6" height="12" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21.5M8.5 21.5h7"/></svg>
@@ -48,16 +68,21 @@
       </span>
       <span class="row-action" id="audioAction">اختار</span>
     </button>
-    <input type="file" id="audioInput" accept="audio/*,.m4a,.mp3,.ogg,.opus,.amr,.wav,.aac,.3gp,.wma,.flac" hidden>
+    <input type="file" id="audioInput" accept="audio/*,.m4a,.mp3,.ogg,.opus,.amr,.wav,.aac,.wma,.flac" hidden>
+    <details class="alt-pick">
+      <summary>الأسماء مش ظاهرة في شاشة اختيار الملفات؟</summary>
+      <p>الشاشة دي بتاعة الموبايل نفسه، وبتطلع من غير أسماء في بعض موبايلات شاومي (HyperOS)، ومش من التطبيق. تقدر تستغنى عنها: افتح التسجيل من تطبيق التسجيلات أو مدير الملفات واضغط «مشاركة» واختار «فيديو الدرس»، وهيتفتح هنا جاهز. نفس الطريقة تنفع للصورة.</p>
+    </details>
 
-    <div class="row row-image">
-      <span class="thumb" id="imageThumb" aria-hidden="true"></span>
+    <div class="row row-image" id="imageRow">
+      <canvas class="thumb" id="imageThumb" width="112" height="84" aria-hidden="true"></canvas>
       <span class="row-text">
         <span class="row-label">الصورة</span>
         <span class="row-value" id="imageValue">من غير صورة</span>
       </span>
       <span class="row-buttons">
         <button type="button" class="link" id="pickImage">تغيير</button>
+        <button type="button" class="link" id="cropImage" hidden>قصّ</button>
         <button type="button" class="link" id="clearImage" hidden>شيلها</button>
       </span>
     </div>
@@ -125,6 +150,34 @@
     <span>اعمل الفيديو</span>
   </button>
 </footer>
+
+<dialog class="crop" id="cropDialog" aria-labelledby="cropTitle">
+  <h2 class="crop-title" id="cropTitle">قصّ الصورة</h2>
+  <p class="crop-tip">حرّك المربع بصباعك، وكبّره وصغّره من الكور اللي في الأركان.</p>
+  <div class="crop-stage-wrap">
+    <div class="crop-stage" id="cropStage">
+      <canvas id="cropCanvas"></canvas>
+      <div class="crop-shade" id="shadeN"></div>
+      <div class="crop-shade" id="shadeS"></div>
+      <div class="crop-shade" id="shadeW"></div>
+      <div class="crop-shade" id="shadeE"></div>
+      <div class="crop-box" id="cropBox">
+        <i data-h="nw"></i><i data-h="ne"></i><i data-h="sw"></i><i data-h="se"></i>
+      </div>
+    </div>
+  </div>
+  <div class="seg seg-crop" role="radiogroup" aria-label="شكل القص">
+    <label><input type="radio" name="cropRatio" value="free" checked><span>حر</span></label>
+    <label><input type="radio" name="cropRatio" value="landscape"><span>عرضي</span></label>
+    <label><input type="radio" name="cropRatio" value="portrait"><span>طولي</span></label>
+    <label><input type="radio" name="cropRatio" value="square"><span>مربع</span></label>
+  </div>
+  <div class="crop-actions">
+    <button type="button" class="link" id="cropAll">الصورة كلها</button>
+    <button type="button" class="btn btn-quiet" id="cropCancel">إلغاء</button>
+    <button type="button" class="btn btn-primary" id="cropOk">تم</button>
+  </div>
+</dialog>
 
 <script type="module" src="js/app.js"></script>
 </body>

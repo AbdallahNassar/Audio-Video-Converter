@@ -1,5 +1,11 @@
 import { drawFrame, ensureFonts, renderJpeg } from "./frame.js";
-import { SIZES } from "./engine.js";
+
+// Output sizes. Kept here (not imported from engine.js) so the first paint
+// does not pull in ffmpeg's loader before it is needed.
+const SIZES = {
+  landscape: { w: 1920, h: 1080 },
+  portrait: { w: 1080, h: 1920 },
+};
 
 const $ = (id) => document.getElementById(id);
 const AR = new Intl.NumberFormat("ar-EG");
@@ -48,15 +54,34 @@ const idb = {
 };
 
 /* ---------- state ---------- */
+// A bad value in storage must never break the form.
+const oneOf = (v, allowed, d) => (allowed.includes(v) ? v : d);
 const state = {
   audio: null,          // File
   audioDuration: 0,
-  imageBlob: null,      // Blob
+  imageBlob: null,      // Blob (the whole picture; the crop is applied when drawing)
   image: null,          // ImageBitmap | HTMLImageElement
-  textMode: prefs.get("textMode", "both"),
-  shape: prefs.get("shape", "landscape"),
+  crop: null,           // {x, y, w, h} fractions of the image, or null for all of it
+  textMode: oneOf(prefs.get("textMode", "both"), ["both", "title", "none"], "both"),
+  shape: oneOf(prefs.get("shape", "landscape"), ["landscape", "portrait", "both"], "landscape"),
+  pos: readPos(),       // text block center per shape, fractions; null = default spot
   results: [],
 };
+// Where the text actually landed in the last preview (after clamping).
+const shownPos = { landscape: null, portrait: null };
+
+function readPos() {
+  const ok = (p) => (p && Number.isFinite(p.x) && Number.isFinite(p.y) ? { x: p.x, y: p.y } : null);
+  try {
+    const p = JSON.parse(prefs.get("pos", "{}")) || {};
+    return { landscape: ok(p.landscape), portrait: ok(p.portrait) };
+  } catch {
+    return { landscape: null, portrait: null };
+  }
+}
+function savePos() {
+  prefs.set("pos", JSON.stringify(state.pos));
+}
 
 /* ---------- theme ---------- */
 function currentTheme() {
@@ -64,23 +89,26 @@ function currentTheme() {
   if (t) return t;
   return matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
 }
-function paintThemeLabel() {
-  $("themeLabel").textContent = currentTheme() === "dark" ? "نهاري" : "ليلي";
-  const meta = document.querySelector('meta[name="theme-color"]:not([media])') || (() => {
-    const m = document.createElement("meta");
-    m.name = "theme-color";
-    document.head.append(m);
-    return m;
-  })();
-  meta.content = currentTheme() === "dark" ? "#1c1612" : "#145a3a";
+function paintTheme() {
+  const theme = currentTheme();
+  $("themeLabel").textContent = theme === "dark" ? "نهاري" : "ليلي";
+  // A manual choice wins over the system one in the browser bar too.
+  if (document.documentElement.dataset.theme) {
+    for (const m of document.querySelectorAll('meta[name="theme-color"]')) {
+      m.content = theme === "dark" ? "#1c1612" : "#145a3a";
+    }
+  }
+  renderPreview();
 }
 $("themeToggle").addEventListener("click", () => {
   const next = currentTheme() === "dark" ? "light" : "dark";
   document.documentElement.dataset.theme = next;
   prefs.set("theme", next);
-  paintThemeLabel();
+  paintTheme();
 });
-paintThemeLabel();
+matchMedia("(prefers-color-scheme: light)").addEventListener?.("change", () => {
+  if (!document.documentElement.dataset.theme) paintTheme();
+});
 
 /* ---------- helpers ---------- */
 function fmtDuration(sec) {
@@ -99,11 +127,19 @@ function audioDuration(file) {
   return new Promise((res) => {
     const a = document.createElement("audio");
     const url = URL.createObjectURL(file);
-    const done = (v) => { URL.revokeObjectURL(url); res(v); };
+    let timer = 0;
+    const done = (v) => {
+      if (!timer) return;
+      clearTimeout(timer);
+      timer = 0;
+      a.removeAttribute("src");
+      URL.revokeObjectURL(url);
+      res(v);
+    };
+    timer = setTimeout(() => done(0), 5000);
     a.preload = "metadata";
     a.onloadedmetadata = () => done(Number.isFinite(a.duration) ? a.duration : 0);
     a.onerror = () => done(0);
-    setTimeout(() => done(0), 5000);
     a.src = url;
   });
 }
@@ -111,14 +147,18 @@ async function decodeImage(blob) {
   if ("createImageBitmap" in window) {
     try { return await createImageBitmap(blob, { imageOrientation: "from-image" }); } catch {}
   }
-  return new Promise((res, rej) => {
+  const url = URL.createObjectURL(blob);
+  try {
     const img = new Image();
-    img.onload = () => res(img);
-    img.onerror = rej;
-    img.src = URL.createObjectURL(blob);
-  });
+    img.src = url;
+    await img.decode();
+    return img;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
 }
-// Keep stored images small: an old phone photo can be 12 MP.
+const release = (img) => { if (img && typeof img.close === "function") img.close(); };
+// Keep stored images small: an old phone photo can be 12 MP (48 MB decoded).
 async function shrinkImage(blob) {
   const img = await decodeImage(blob);
   const max = 2000;
@@ -128,7 +168,9 @@ async function shrinkImage(blob) {
   c.width = Math.round(img.width * scale);
   c.height = Math.round(img.height * scale);
   c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+  release(img);
   const small = await new Promise((r) => c.toBlob(r, "image/jpeg", 0.9));
+  c.width = c.height = 0;
   return { blob: small, img: await decodeImage(small) };
 }
 function safeName(s) {
@@ -136,24 +178,111 @@ function safeName(s) {
 }
 
 /* ---------- preview ---------- */
+const CANVAS = { landscape: "pvLandscape", portrait: "pvPortrait" };
+const visibleShapes = () => (state.shape === "both" ? ["landscape", "portrait"] : [state.shape]);
+const frameOptions = (title, name) => ({
+  image: state.image,
+  crop: state.crop,
+  title,
+  name,
+  textMode: state.textMode,
+  theme: currentTheme(),
+});
+
+// Match each preview canvas to its on-screen size so it is sharp but not oversized.
+function sizePreview(shape) {
+  const c = $(CANVAS[shape]);
+  const cssW = c.parentElement.clientWidth;
+  if (!cssW) return false;
+  const { w, h } = SIZES[shape];
+  const pw = Math.min(w, Math.round(cssW * Math.min(2, window.devicePixelRatio || 1)));
+  const ph = Math.round((pw * h) / w);
+  if (c.width === pw && c.height === ph) return false;
+  c.width = pw;
+  c.height = ph;
+  return true;
+}
+
 let previewQueued = false;
 function renderPreview() {
   if (previewQueued) return;
   previewQueued = true;
   requestAnimationFrame(async () => {
-    previewQueued = false;
     await ensureFonts();
+    previewQueued = false;
     $("preview").dataset.shape = state.shape;
-    const o = {
-      image: state.image,
-      title: $("title").value || "عنوان الدرس هنا",
-      name: $("name").value || "اسم الشيخ",
-      textMode: state.textMode,
-    };
-    drawFrame($("pvLandscape"), o);
-    drawFrame($("pvPortrait"), o);
+    const textOn = state.textMode !== "none";
+    $("preview").classList.toggle("can-move", textOn);
+    $("moveBox").hidden = !textOn;
+    $("previewNote").textContent = textOn ? "اسحب الكلام على الصورة عشان تحركه" : "ده شكل الفيديو";
+    const o = frameOptions($("title").value || "عنوان الدرس هنا", $("name").value || "اسم الشيخ");
+    // Only draw what is on screen; the background is cached, so typing redraws just the text.
+    for (const s of visibleShapes()) {
+      sizePreview(s);
+      shownPos[s] = drawFrame($(CANVAS[s]), { ...o, pos: drag && drag.shape === s ? drag.pos : state.pos[s] });
+    }
   });
 }
+if ("ResizeObserver" in window) {
+  const ro = new ResizeObserver(() => renderPreview());
+  for (const s of Object.keys(CANVAS)) ro.observe($(CANVAS[s]).parentElement);
+} else {
+  addEventListener("resize", () => renderPreview());
+}
+
+/* ---------- moving the text on the picture ---------- */
+let drag = null;
+for (const shape of Object.keys(CANVAS)) {
+  const c = $(CANVAS[shape]);
+  c.addEventListener("pointerdown", (e) => {
+    if (state.textMode === "none" || !shownPos[shape]) return;
+    e.preventDefault();
+    c.setPointerCapture(e.pointerId);
+    const rect = c.getBoundingClientRect();
+    drag = { shape, id: e.pointerId, x: e.clientX, y: e.clientY, rect, from: shownPos[shape], pos: shownPos[shape] };
+  });
+  c.addEventListener("pointermove", (e) => {
+    if (!drag || drag.id !== e.pointerId) return;
+    drag.pos = {
+      x: drag.from.x + (e.clientX - drag.x) / drag.rect.width,
+      y: drag.from.y + (e.clientY - drag.y) / drag.rect.height,
+    };
+    renderPreview();
+  });
+  const end = async (e) => {
+    if (!drag || drag.id !== e.pointerId) return;
+    const s = drag.shape;
+    const moved = Math.abs(e.clientX - drag.x) + Math.abs(e.clientY - drag.y) > 3;
+    drag = null;
+    if (!moved) { renderPreview(); return; }
+    // Keep the clamped spot the user actually saw, not where the finger went.
+    state.pos[s] = shownPos[s];
+    savePos();
+    renderPreview();
+  };
+  c.addEventListener("pointerup", end);
+  c.addEventListener("pointercancel", end);
+}
+
+const STEP = 0.04;
+for (const b of document.querySelectorAll(".move-btn")) {
+  b.addEventListener("click", () => {
+    const dx = Number(b.dataset.dx) * STEP;
+    const dy = Number(b.dataset.dy) * STEP;
+    for (const s of visibleShapes()) {
+      const base = shownPos[s] || state.pos[s];
+      if (!base) continue;
+      state.pos[s] = { x: Math.min(1, Math.max(0, base.x + dx)), y: Math.min(1, Math.max(0, base.y + dy)) };
+    }
+    savePos();
+    renderPreview();
+  });
+}
+$("resetPos").addEventListener("click", () => {
+  state.pos = { landscape: null, portrait: null };
+  savePos();
+  renderPreview();
+});
 
 /* ---------- form wiring ---------- */
 function syncRadios() {
@@ -172,6 +301,7 @@ document.querySelectorAll('input[name="shape"]').forEach((r) =>
   r.addEventListener("change", () => {
     state.shape = r.value;
     prefs.set("shape", r.value);
+    $("preview").dataset.shape = state.shape; // lay out first so the canvases get their size
     renderPreview();
   }));
 
@@ -209,34 +339,77 @@ async function setAudio(file) {
   }
 }
 
+// The crop box starts in the video's shape, so the picture fills it with no blurred edges.
+const cropRatio = () => (state.shape === "both" ? "free" : state.shape);
+let cropMod = null;
+async function askCrop(img, start) {
+  cropMod = cropMod || (await import("./crop.js"));
+  return cropMod.openCrop(img, start, start ? "free" : cropRatio());
+}
+
 $("pickImage").addEventListener("click", () => $("imageInput").click());
+// Shared by the file input and by a picture shared to the app from another app.
+async function adoptImage(blob) {
+  const picked = await shrinkImage(blob);
+  // Cancelling the crop keeps the whole new picture.
+  const crop = await askCrop(picked.img, null);
+  setImage(picked.blob, picked.img, crop || null);
+  idb.set("lastImage", picked.blob);
+  idb.set("lastCrop", crop || undefined);
+}
 $("imageInput").addEventListener("change", async () => {
   const f = $("imageInput").files && $("imageInput").files[0];
   $("imageInput").value = "";
   if (!f) return;
   try {
-    const { blob, img } = await shrinkImage(f);
-    await setImage(blob, img);
-    idb.set("lastImage", blob);
+    await adoptImage(f);
   } catch {
     hint("الصورة دي مافتحتش. جرّب صورة تانية.");
   }
 });
+$("cropImage").addEventListener("click", async () => {
+  if (!state.image) return;
+  const crop = await askCrop(state.image, state.crop);
+  if (crop === undefined) return; // cancelled
+  state.crop = crop;
+  idb.set("lastCrop", crop || undefined);
+  paintThumb();
+  renderPreview();
+});
 $("clearImage").addEventListener("click", () => {
-  setImage(null, null);
+  setImage(null, null, null);
   idb.set("lastImage", undefined);
+  idb.set("lastCrop", undefined);
 });
 
-let thumbURL = null;
-async function setImage(blob, img) {
+function paintThumb() {
+  const c = $("imageThumb");
+  const g = c.getContext("2d");
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  c.width = Math.round(56 * dpr);
+  c.height = Math.round(42 * dpr);
+  g.clearRect(0, 0, c.width, c.height);
+  const img = state.image;
+  if (!img) return;
+  const cr = state.crop || { x: 0, y: 0, w: 1, h: 1 };
+  const sw = cr.w * img.width;
+  const sh = cr.h * img.height;
+  const s = Math.max(c.width / sw, c.height / sh);
+  g.drawImage(img, cr.x * img.width, cr.y * img.height, sw, sh,
+    (c.width - sw * s) / 2, (c.height - sh * s) / 2, sw * s, sh * s);
+}
+
+function setImage(blob, img, crop) {
+  if (state.image && state.image !== img) release(state.image);
   state.imageBlob = blob;
   state.image = img;
-  if (thumbURL) URL.revokeObjectURL(thumbURL);
-  thumbURL = blob ? URL.createObjectURL(blob) : null;
-  $("imageThumb").style.backgroundImage = thumbURL ? `url("${thumbURL}")` : "";
+  state.crop = img ? crop : null;
+  paintThumb();
   $("imageValue").textContent = blob ? "آخر صورة اخترتها" : "من غير صورة";
   $("pickImage").textContent = blob ? "تغيير" : "اختار صورة";
+  $("cropImage").hidden = !blob;
   $("clearImage").hidden = !blob;
+  $("imageRow").classList.toggle("has-image", !!blob);
   renderPreview();
 }
 
@@ -253,22 +426,32 @@ function show(view) {
 
 /* ---------- progress: the lattice fills with light ---------- */
 const CELLS = 40;
+let cells = [];
+let cellsOn = 0;
+let shownPct = -1;
 function buildLattice() {
   const l = $("lattice");
-  l.innerHTML = "";
-  for (let i = 0; i < CELLS; i++) l.append(document.createElement("i"));
+  l.textContent = "";
+  cells = Array.from({ length: CELLS }, () => document.createElement("i"));
+  l.append(...cells);
+  cellsOn = 0;
+  shownPct = -1;
 }
 function setProgress(ratio) {
   const pct = Math.max(0, Math.min(100, Math.round(ratio * 100)));
+  if (pct === shownPct) return;
+  shownPct = pct;
+  // touch only the cells that change
   const on = Math.round((pct / 100) * CELLS);
-  [...$("lattice").children].forEach((c, i) => c.classList.toggle("on", i < on));
+  for (let i = Math.min(on, cellsOn); i < Math.max(on, cellsOn); i++) cells[i].classList.toggle("on", i < on);
+  cellsOn = on;
   $("lattice").setAttribute("aria-valuenow", String(pct));
   $("percent").textContent = AR.format(pct);
 }
 
 function buildSteps(shapes, firstTime) {
   const steps = [];
-  if (firstTime) steps.push({ id: "download", label: "تجهيز الأداة (أول مرة بس)", weight: 3 });
+  if (firstTime) steps.push({ id: "download", label: "تجهيز الأداة", weight: 3 });
   steps.push({ id: "read", label: "قراءة التسجيل", weight: 0.3 });
   steps.push({ id: "audio", label: "تجهيز الصوت", weight: 3 });
   for (const s of shapes) {
@@ -278,29 +461,38 @@ function buildSteps(shapes, firstTime) {
   }
   const total = steps.reduce((a, s) => a + s.weight, 0);
   const ol = $("steps");
-  ol.innerHTML = "";
+  ol.textContent = "";
   for (const s of steps) {
-    const li = document.createElement("li");
-    li.textContent = s.label;
-    li.dataset.id = s.id;
-    ol.append(li);
+    s.li = document.createElement("li");
+    s.li.textContent = s.label;
+    ol.append(s.li);
   }
   const done = new Map();
-  return (id, r) => {
-    done.set(id, r);
+  let current = null;
+  let queued = false;
+  // ffmpeg reports progress many times a second; paint at most once per frame.
+  const paint = () => {
+    queued = false;
     let acc = 0;
     let reachedCurrent = false;
     for (const s of steps) {
-      const v = done.get(s.id) ?? 0;
-      acc += s.weight * v;
-      const li = ol.querySelector(`[data-id="${s.id}"]`);
-      li.classList.toggle("done", v >= 1);
-      li.classList.toggle("now", s.id === id && v < 1);
-      if (s.id === id) reachedCurrent = true;
+      let v = done.get(s.id) ?? 0;
+      if (s.id === current) reachedCurrent = true;
       // steps before the current one count as done (e.g. skipped audio work)
-      if (!reachedCurrent && v < 1) { li.classList.add("done"); acc += s.weight * (1 - v); done.set(s.id, 1); }
+      if (!reachedCurrent && v < 1) { v = 1; done.set(s.id, 1); }
+      acc += s.weight * v;
+      s.li.classList.toggle("done", v >= 1);
+      s.li.classList.toggle("now", s.id === current && v < 1);
     }
     setProgress(acc / total);
+  };
+  return (id, r) => {
+    done.set(id, r);
+    current = id;
+    if (!queued) {
+      queued = true;
+      requestAnimationFrame(paint);
+    }
   };
 }
 
@@ -316,7 +508,7 @@ async function keepAwake(on) {
 /* ---------- make ---------- */
 let engine = null;
 let running = false;
-let cancelled = false;
+let job = 0; // bumps on every start and cancel, so a stale run cannot touch the screen
 
 $("makeBtn").addEventListener("click", make);
 async function make() {
@@ -335,8 +527,8 @@ async function make() {
   }
   hint("");
   running = true;
-  cancelled = false;
-  const shapes = state.shape === "both" ? ["landscape", "portrait"] : [state.shape];
+  const my = ++job;
+  const shapes = visibleShapes();
   buildLattice();
   setProgress(0);
   $("workTitle").textContent = "بنعمل الفيديو…";
@@ -352,23 +544,28 @@ async function make() {
       await engine.load((r) => step("download", r * 0.97));
       step("download", 1);
     }
+    // Cancelled while the core was loading: do not start a job nobody wants.
+    if (my !== job) return;
     const frames = {};
-    const o = { image: state.image, title, name: $("name").value.trim(), textMode: state.textMode };
-    for (const s of shapes) frames[s] = await renderJpeg(o, SIZES[s].w, SIZES[s].h);
-    const out = await engine.makeVideos(state.audio, frames, title, (id, r) => step(id, r));
+    const o = frameOptions(title, $("name").value.trim());
+    for (const s of shapes) frames[s] = await renderJpeg({ ...o, pos: state.pos[s] }, SIZES[s].w, SIZES[s].h);
+    const out = await engine.makeVideos(state.audio, frames, title, (id, r) => { if (my === job) step(id, r); });
+    if (my !== job) return;
     setProgress(1);
     showResults(out, shapes, title);
   } catch (err) {
-    if (!cancelled) showError(err);
+    if (my === job) showError(err);
   } finally {
-    running = false;
-    keepAwake(false);
+    if (my === job) {
+      running = false;
+      keepAwake(false);
+    }
   }
 }
 
 $("cancelBtn").addEventListener("click", () => {
   if (!running || !engine) { show("formView"); return; }
-  cancelled = true;
+  job++;
   engine.cancel();
   running = false;
   keepAwake(false);
@@ -388,11 +585,17 @@ function showError(err) {
 }
 $("retryBtn").addEventListener("click", () => show("formView"));
 
-function showResults(out, shapes, title) {
+// Finished videos can be 100+ MB each; let them go before the next one is made.
+function clearResults() {
+  for (const v of $("results").querySelectorAll("video")) { v.removeAttribute("src"); v.load(); }
   for (const r of state.results) URL.revokeObjectURL(r.url);
   state.results = [];
+  $("results").textContent = "";
+}
+
+function showResults(out, shapes, title) {
+  clearResults();
   const box = $("results");
-  box.innerHTML = "";
   for (const s of shapes) {
     const blob = out[s];
     if (!blob) continue;
@@ -405,7 +608,9 @@ function showResults(out, shapes, title) {
     const card = document.createElement("article");
     card.className = "result";
     const h = document.createElement("h3");
-    h.innerHTML = `${s === "landscape" ? "الفيديو العرضي" : "الفيديو الطولي"} <small>(${fmtSize(blob.size)})</small>`;
+    const size = document.createElement("small");
+    size.textContent = ` (${fmtSize(blob.size)})`;
+    h.append(s === "landscape" ? "الفيديو العرضي" : "الفيديو الطولي", size);
     const v = document.createElement("video");
     v.src = url;
     v.controls = true;
@@ -434,6 +639,7 @@ function showResults(out, shapes, title) {
 }
 
 $("newBtn").addEventListener("click", () => {
+  clearResults();
   state.audio = null;
   $("title").value = "";
   $("audioValue").textContent = "اضغط واختار تسجيل الدرس";
@@ -446,15 +652,15 @@ $("newBtn").addEventListener("click", () => {
 /* ---------- start ---------- */
 async function init() {
   syncRadios();
+  paintTheme();
   try {
     const blob = await idb.get("lastImage");
-    if (blob) await setImage(blob, await decodeImage(blob));
-    else setImage(null, null);
+    if (blob) setImage(blob, await decodeImage(blob), (await idb.get("lastCrop")) || null);
+    else setImage(null, null, null);
   } catch {
-    setImage(null, null);
+    setImage(null, null, null);
   }
-  renderPreview();
-  // A recording shared from WhatsApp or the recorder app (Android share sheet).
+  // A recording or a picture shared from another app (Android share sheet).
   if (new URLSearchParams(location.search).has("shared") && "caches" in window) {
     try {
       const cache = await caches.open("dv-share");
@@ -464,6 +670,12 @@ async function init() {
         const blob = await res.blob();
         await setAudio(new File([blob], name, { type: blob.type }));
         await cache.delete("shared-audio");
+      }
+      const imgRes = await cache.match("shared-image");
+      if (imgRes) {
+        const blob = await imgRes.blob();
+        await cache.delete("shared-image");
+        await adoptImage(blob);
       }
     } catch {}
     history.replaceState(null, "", location.pathname);

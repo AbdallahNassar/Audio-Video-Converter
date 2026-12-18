@@ -1,7 +1,7 @@
 // Offline app shell + Android "share to" target.
-const VERSION = "dv-v4";
+const VERSION = "dv-v5";
 const SHELL = [
-  "./", "index.html", "css/app.css", "js/app.js", "js/frame.js", "js/engine.js",
+  "./", "index.html", "css/app.css", "js/app.js", "js/frame.js", "js/engine.js", "js/crop.js",
   "vendor/ffmpeg/index.js", "vendor/ffmpeg/classes.js", "vendor/ffmpeg/const.js",
   "vendor/ffmpeg/errors.js", "vendor/ffmpeg/types.js", "vendor/ffmpeg/utils.js", "vendor/ffmpeg/worker.js",
   "vendor/core/ffmpeg-core.js",
@@ -29,12 +29,15 @@ self.addEventListener("fetch", (e) => {
     e.respondWith((async () => {
       try {
         const form = await e.request.formData();
-        const file = form.get("audio");
-        if (file && typeof file !== "string") {
-          const cache = await caches.open("dv-share");
-          await cache.put("shared-audio", new Response(file, {
-            headers: { "content-type": file.type || "audio/*", "x-name": encodeURIComponent(file.name || "تسجيل") },
-          }));
+        const cache = await caches.open("dv-share");
+        // A recording (or a picture) shared from another app: no file picker needed.
+        for (const kind of ["audio", "image"]) {
+          const file = form.get(kind);
+          if (file && typeof file !== "string") {
+            await cache.put(`shared-${kind}`, new Response(file, {
+              headers: { "content-type": file.type || `${kind}/*`, "x-name": encodeURIComponent(file.name || (kind === "audio" ? "تسجيل" : "صورة")) },
+            }));
+          }
         }
       } catch {}
       return Response.redirect(new URL("./?shared=1", self.registration.scope).href, 303);

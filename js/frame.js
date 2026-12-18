@@ -1,9 +1,24 @@
 // Draws the still picture of the video (also used for the live preview).
-export const VIDEO_COLORS = {
-  wood: "#1c1612",
-  wood2: "#2a2019",
-  light: "#d4a259",
-  ivory: "#f3eadb",
+
+// Picture colors follow the app theme: walnut + lamplight at night,
+// mosque green by day. Channels are "r,g,b" so alpha can vary per use.
+export const PALETTES = {
+  dark: {
+    ground: "#191410",
+    glow: "#3a2a1c",
+    line: "212,162,89",
+    text: "#f3eadb",
+    accent: "#dcae68",
+    scrim: "18,13,10",
+  },
+  light: {
+    ground: "#0c3826",
+    glow: "#145a3a",
+    line: "167,209,184",
+    text: "#f5f8f3",
+    accent: "#a9e0bf",
+    scrim: "4,28,18",
+  },
 };
 
 let fontsReady = null;
@@ -17,69 +32,156 @@ export function ensureFonts() {
   return fontsReady;
 }
 
-function latticePattern(ctx, cell) {
-  // A turned-wood mashrabiya: beads on a square grid joined by bars,
-  // the gaps between them glowing with warm light.
+function makeCanvas(w, h) {
   const c = document.createElement("canvas");
-  c.width = c.height = cell;
-  const g = c.getContext("2d");
-  g.fillStyle = "#3a2a1c";
-  g.fillRect(0, 0, cell, cell);
-  const r = cell * 0.2;
-  const grad = g.createRadialGradient(cell / 2, cell / 2, 0, cell / 2, cell / 2, cell * 0.5);
-  grad.addColorStop(0, "rgba(212,162,89,0.55)");
-  grad.addColorStop(1, "rgba(212,162,89,0.12)");
-  g.fillStyle = grad;
-  g.fillRect(cell * 0.18, cell * 0.18, cell * 0.64, cell * 0.64);
-  g.fillStyle = VIDEO_COLORS.wood;
-  const bar = cell * 0.12;
-  g.fillRect(0, (cell - bar) / 2, cell, bar);
-  g.fillRect((cell - bar) / 2, 0, bar, cell);
-  for (const [x, y] of [[0, 0], [cell, 0], [0, cell], [cell, cell], [cell / 2, cell / 2]]) {
-    g.beginPath();
-    g.arc(x, y, r, 0, Math.PI * 2);
-    g.fill();
+  c.width = Math.max(1, Math.round(w));
+  c.height = Math.max(1, Math.round(h));
+  return c;
+}
+
+/* ---------- empty background: an eight-fold star lattice ---------- */
+
+// Outline of an eight-pointed star (two squares overlapped, the khatam).
+function star8(g, x, y, r, rot = 0) {
+  const ri = r * 0.7654; // where the two squares' edges cross
+  for (let k = 0; k < 16; k++) {
+    const a = rot + (k * Math.PI) / 8;
+    const rr = k % 2 ? ri : r;
+    const px = x + rr * Math.cos(a);
+    const py = y + rr * Math.sin(a);
+    if (k === 0) g.moveTo(px, py);
+    else g.lineTo(px, py);
   }
-  return ctx.createPattern(c, "repeat");
+  g.closePath();
 }
 
-function drawDefaultBackground(ctx, w, h) {
-  ctx.fillStyle = VIDEO_COLORS.wood;
+function drawPattern(ctx, w, h, pal) {
+  const unit = Math.min(w, h);
+  // soft light behind the lattice, darker toward the edges
+  const bg = ctx.createRadialGradient(w / 2, h * 0.42, 0, w / 2, h * 0.42, Math.hypot(w, h) * 0.6);
+  bg.addColorStop(0, pal.glow);
+  bg.addColorStop(1, pal.ground);
+  ctx.fillStyle = bg;
   ctx.fillRect(0, 0, w, h);
-  ctx.save();
-  ctx.globalAlpha = 0.6;
-  ctx.fillStyle = latticePattern(ctx, Math.round(Math.min(w, h) / 9));
+
+  // Big stars on a square grid (tips touching), small stars in the gaps,
+  // a ring inside each big star. Grid is centered on the picture.
+  const s = unit / 4.2;
+  const R = s / 2;
+  const r2 = s * (Math.SQRT1_2 - 0.5);
+  const cx = w / 2;
+  const cy = h / 2;
+  const nx = Math.ceil(w / 2 / s) + 1;
+  const ny = Math.ceil(h / 2 / s) + 1;
+
+  const big = new Path2D();
+  const small = new Path2D();
+  const rings = new Path2D();
+  for (let i = -nx; i <= nx; i++) {
+    for (let j = -ny; j <= ny; j++) {
+      const x = cx + i * s;
+      const y = cy + j * s;
+      star8(big, x, y, R);
+      star8(small, x, y, R * 0.52, Math.PI / 8);
+      star8(small, x + s / 2, y + s / 2, r2 * 1.25, Math.PI / 8);
+      rings.moveTo(x + R * 0.3, y);
+      rings.arc(x, y, R * 0.3, 0, Math.PI * 2);
+    }
+  }
+
+  // strapwork: a light band with a dark core reads as carved, interlaced lines
+  ctx.lineJoin = "round";
+  ctx.strokeStyle = `rgba(${pal.line},0.30)`;
+  ctx.lineWidth = Math.max(1.5, s * 0.05);
+  ctx.stroke(big);
+  ctx.strokeStyle = pal.ground;
+  ctx.globalAlpha = 0.85;
+  ctx.lineWidth = Math.max(0.6, s * 0.018);
+  ctx.stroke(big);
+  ctx.globalAlpha = 1;
+  // small stars and rings stay quiet, so the lattice does not turn into chainmail
+  ctx.strokeStyle = `rgba(${pal.line},0.16)`;
+  ctx.lineWidth = Math.max(1, s * 0.03);
+  ctx.stroke(small);
+  ctx.strokeStyle = `rgba(${pal.line},0.18)`;
+  ctx.lineWidth = Math.max(1, s * 0.014);
+  ctx.stroke(rings);
+
+  // vignette so the middle stays calm and the edges recede
+  const v = ctx.createRadialGradient(w / 2, h / 2, unit * 0.25, w / 2, h / 2, Math.hypot(w, h) * 0.62);
+  v.addColorStop(0, "rgba(0,0,0,0)");
+  v.addColorStop(1, "rgba(0,0,0,0.55)");
+  ctx.fillStyle = v;
   ctx.fillRect(0, 0, w, h);
-  ctx.restore();
-  // soft window light falling from the top corner
-  const g = ctx.createRadialGradient(w * 0.8, h * 0.1, 0, w * 0.8, h * 0.1, Math.max(w, h) * 0.9);
-  g.addColorStop(0, "rgba(212,162,89,0.18)");
-  g.addColorStop(1, "rgba(28,22,18,0.65)");
-  ctx.fillStyle = g;
-  ctx.fillRect(0, 0, w, h);
+
+  // a thin double frame, like a page border in a printed book
+  const m = unit * 0.035;
+  ctx.strokeStyle = `rgba(${pal.line},0.55)`;
+  ctx.lineWidth = Math.max(1, unit * 0.0035);
+  ctx.strokeRect(m, m, w - m * 2, h - m * 2);
+  const m2 = m + unit * 0.012;
+  ctx.strokeStyle = `rgba(${pal.line},0.3)`;
+  ctx.strokeRect(m2, m2, w - m2 * 2, h - m2 * 2);
 }
 
-function drawImage(ctx, img, w, h) {
-  const ia = img.width / img.height;
+/* ---------- picked image ---------- */
+
+function sourceRect(img, crop) {
+  const iw = img.width;
+  const ih = img.height;
+  if (!crop) return [0, 0, iw, ih];
+  return [crop.x * iw, crop.y * ih, Math.max(1, crop.w * iw), Math.max(1, crop.h * ih)];
+}
+
+function drawPicture(ctx, img, crop, w, h) {
+  const [sx, sy, sw, sh] = sourceRect(img, crop);
+  const ia = sw / sh;
   const fa = w / h;
-  const cover = (a) => {
-    let dw = w, dh = h;
-    if (a > fa) dw = h * a; else dh = w / a;
-    ctx.drawImage(img, (w - dw) / 2, (h - dh) / 2, dw, dh);
+  const cover = (g, gw, gh) => {
+    let dw = gw, dh = gh;
+    if (ia > gw / gh) dw = gh * ia; else dh = gw / ia;
+    g.drawImage(img, sx, sy, sw, sh, (gw - dw) / 2, (gh - dh) / 2, dw, dh);
   };
   if (Math.abs(ia - fa) / fa < 0.18) {
-    cover(ia);
+    cover(ctx, w, h);
     return;
   }
-  // Different shape: blurred fill behind, whole picture on top.
+  // Different shape: a soft, dark fill behind, the whole picture on top.
+  // Blur by drawing tiny and scaling up: cheap, and works where ctx.filter does not.
+  const small = makeCanvas(w / 24, h / 24);
+  cover(small.getContext("2d"), small.width, small.height);
   ctx.save();
-  ctx.filter = `blur(${Math.round(Math.max(w, h) / 40)}px) brightness(0.55)`;
-  cover(ia);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(small, 0, 0, w, h);
+  ctx.fillStyle = "rgba(0,0,0,0.45)";
+  ctx.fillRect(0, 0, w, h);
   ctx.restore();
   let dw = w, dh = h;
   if (ia > fa) dh = w / ia; else dw = h * ia;
-  ctx.drawImage(img, (w - dw) / 2, (h - dh) / 2, dw, dh);
+  ctx.drawImage(img, sx, sy, sw, sh, (w - dw) / 2, (h - dh) / 2, dw, dh);
 }
+
+/* ---------- background layer, cached per canvas ---------- */
+
+const layers = new WeakMap();
+function cropKey(c) {
+  return c ? `${c.x.toFixed(4)},${c.y.toFixed(4)},${c.w.toFixed(4)},${c.h.toFixed(4)}` : "";
+}
+function backgroundLayer(canvas, o, w, h) {
+  const theme = o.theme === "light" ? "light" : "dark";
+  const key = `${w}x${h}|${theme}|${cropKey(o.crop)}`;
+  const hit = layers.get(canvas);
+  if (hit && hit.key === key && hit.image === o.image) return hit.layer;
+  const layer = makeCanvas(w, h);
+  const g = layer.getContext("2d");
+  if (o.image) drawPicture(g, o.image, o.crop, w, h);
+  else drawPattern(g, w, h, PALETTES[theme]);
+  layers.set(canvas, { key, image: o.image, layer });
+  return layer;
+}
+
+/* ---------- text ---------- */
 
 function wrap(ctx, text, maxW, maxLines) {
   const words = text.split(/\s+/).filter(Boolean);
@@ -102,71 +204,117 @@ function wrap(ctx, text, maxW, maxLines) {
   return lines;
 }
 
+const clamp = (v, lo, hi) => (lo > hi ? (lo + hi) / 2 : Math.min(hi, Math.max(lo, v)));
+
+/**
+ * Where the title + name block sits. `o.pos` is the block center as a
+ * fraction of the picture ({x, y} in 0..1); without it the block sits low.
+ */
+function layoutText(ctx, w, h, o) {
+  const title = o.textMode !== "none" ? (o.title || "").trim() : "";
+  const name = o.textMode === "both" ? (o.name || "").trim() : "";
+  if (!title && !name) return null;
+  const portrait = h > w;
+  const unit = Math.min(w, h);
+  const pad = unit * 0.07;
+  const titleSize = Math.round(unit * (portrait ? 0.088 : 0.092));
+  const nameSize = Math.round(titleSize * 0.58);
+  const titleFont = `700 ${titleSize}px "Noto Nastaliq Urdu", "Almarai", serif`;
+  const nameFont = `400 ${nameSize}px "Noto Nastaliq Urdu", "Almarai", serif`;
+  ctx.direction = "rtl";
+  ctx.font = titleFont;
+  // leave side room in landscape so the text can move left and right
+  const maxW = (w - pad * 2) * (portrait ? 1 : 0.8);
+  const lines = title ? wrap(ctx, title, maxW, 3) : [];
+  let blockW = 0;
+  for (const ln of lines) blockW = Math.max(blockW, ctx.measureText(ln).width);
+  let nameW = 0;
+  if (name) {
+    ctx.font = nameFont;
+    nameW = ctx.measureText(name).width;
+    blockW = Math.max(blockW, nameW + nameSize * 4.4);
+  }
+  const lineH = titleSize * 2.1;
+  const blockH = lines.length * lineH + (name ? nameSize * 3.2 : 0);
+  // Default: low on the picture. Portrait stays above the bottom fifth where app buttons sit.
+  const defBottom = portrait ? h * 0.78 : h - pad;
+  const half = blockW / 2;
+  const cx = clamp(o.pos ? o.pos.x * w : w / 2, pad + half, w - pad - half);
+  const cy = clamp(o.pos ? o.pos.y * h : defBottom - blockH / 2, pad * 0.5 + blockH / 2, h - pad * 0.5 - blockH / 2);
+  return { lines, name, nameW, titleFont, nameFont, titleSize, nameSize, lineH, blockW, blockH, cx, cy, unit };
+}
+
+function drawText(ctx, w, h, t, pal) {
+  const top = t.cy - t.blockH / 2;
+  const bottom = t.cy + t.blockH / 2;
+
+  // Scrim band so the text reads on any picture; runs to the edge when the text is near it.
+  const fromEdge = top - t.unit * 0.22 <= 0;
+  const toEdge = bottom + t.unit * 0.22 >= h;
+  const sTop = fromEdge ? 0 : top - t.unit * 0.12;
+  const sBot = toEdge ? h : Math.min(h, bottom + t.unit * 0.1);
+  const span = sBot - sTop;
+  const g = ctx.createLinearGradient(0, sTop, 0, sBot);
+  g.addColorStop(0, `rgba(${pal.scrim},${fromEdge ? 0.82 : 0})`);
+  g.addColorStop(Math.min(0.49, Math.max(0.01, (top - sTop) / span)), `rgba(${pal.scrim},0.72)`);
+  if (toEdge) {
+    g.addColorStop(1, `rgba(${pal.scrim},0.82)`);
+  } else {
+    g.addColorStop(Math.max(0.51, (bottom - sTop) / span), `rgba(${pal.scrim},0.72)`);
+    g.addColorStop(1, `rgba(${pal.scrim},0)`);
+  }
+  ctx.fillStyle = g;
+  ctx.fillRect(0, sTop, w, span);
+
+  ctx.direction = "rtl";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "alphabetic";
+  ctx.shadowColor = "rgba(0,0,0,0.45)";
+  ctx.shadowBlur = t.titleSize * 0.15;
+  ctx.shadowOffsetY = t.titleSize * 0.04;
+  ctx.font = t.titleFont;
+  ctx.fillStyle = pal.text;
+  t.lines.forEach((ln, i) => ctx.fillText(ln, t.cx, top + t.titleSize * 1.5 + i * t.lineH));
+  if (t.name) {
+    ctx.font = t.nameFont;
+    ctx.fillStyle = pal.accent;
+    const y = top + t.lines.length * t.lineH + t.nameSize * 2.2;
+    ctx.fillText(t.name, t.cx, y);
+    ctx.shadowColor = "transparent";
+    // short rule on each side of the name
+    const len = t.nameSize * 1.4;
+    const th = Math.max(2, t.nameSize * 0.08);
+    const ry = y - t.nameSize * 0.35;
+    ctx.fillRect(t.cx + t.nameW / 2 + t.nameSize * 0.6, ry, len, th);
+    ctx.fillRect(t.cx - t.nameW / 2 - t.nameSize * 0.6 - len, ry, len, th);
+  }
+  ctx.shadowColor = "transparent";
+  ctx.shadowBlur = 0;
+  ctx.shadowOffsetY = 0;
+}
+
 /**
  * @param {HTMLCanvasElement} canvas sized to the output (or preview) size
- * @param {{image?: ImageBitmap|HTMLImageElement, title: string, name: string, textMode: "both"|"title"|"none"}} o
+ * @param {{image?: CanvasImageSource & {width:number,height:number}, crop?: {x,y,w,h},
+ *   title: string, name: string, textMode: "both"|"title"|"none",
+ *   theme?: "dark"|"light", pos?: {x:number,y:number}|null}} o
+ * @returns {{x:number,y:number}|null} where the text block ended up (fractions)
  */
 export function drawFrame(canvas, o) {
   const ctx = canvas.getContext("2d");
   const w = canvas.width;
   const h = canvas.height;
-  const portrait = h > w;
-  ctx.clearRect(0, 0, w, h);
-  if (o.image) drawImage(ctx, o.image, w, h);
-  else drawDefaultBackground(ctx, w, h);
-
-  const title = o.textMode !== "none" ? (o.title || "").trim() : "";
-  const name = o.textMode === "both" ? (o.name || "").trim() : "";
-  if (!title && !name) return;
-
-  const unit = Math.min(w, h);
-  const pad = unit * 0.07;
-  const titleSize = Math.round(unit * (portrait ? 0.088 : 0.092));
-  const nameSize = Math.round(titleSize * 0.58);
-  ctx.direction = "rtl";
-  ctx.textAlign = "center";
-  ctx.textBaseline = "alphabetic";
-  ctx.font = `700 ${titleSize}px "Noto Nastaliq Urdu", "Almarai", serif`;
-  const lines = title ? wrap(ctx, title, w - pad * 2, 3) : [];
-  const lineH = titleSize * 2.1;
-  const blockH = lines.length * lineH + (name ? nameSize * 3.2 : 0);
-  // Portrait: keep text above the bottom fifth where app buttons sit.
-  const bottom = portrait ? h * 0.78 : h - pad;
-  const top = bottom - blockH;
-
-  // Scrim so text reads on any picture; fades out to the bottom edge.
-  const scrimTop = Math.max(0, top - unit * 0.12);
-  const g = ctx.createLinearGradient(0, scrimTop, 0, h);
-  g.addColorStop(0, "rgba(20,15,11,0)");
-  g.addColorStop(Math.min(0.99, (top - scrimTop) / (h - scrimTop)), "rgba(20,15,11,0.72)");
-  g.addColorStop(1, "rgba(20,15,11,0.82)");
-  ctx.fillStyle = g;
-  ctx.fillRect(0, scrimTop, w, h - scrimTop);
-
-  ctx.fillStyle = VIDEO_COLORS.ivory;
-  ctx.shadowColor = "rgba(0,0,0,0.45)";
-  ctx.shadowBlur = titleSize * 0.15;
-  ctx.shadowOffsetY = titleSize * 0.04;
-  lines.forEach((ln, i) => ctx.fillText(ln, w / 2, top + titleSize * 1.5 + i * lineH));
-  if (name) {
-    ctx.font = `400 ${nameSize}px "Noto Nastaliq Urdu", "Almarai", serif`;
-    ctx.fillStyle = VIDEO_COLORS.light;
-    const y = top + lines.length * lineH + nameSize * 2.2;
-    // short rule on each side of the name
-    const nw = ctx.measureText(name).width;
-    ctx.fillText(name, w / 2, y);
-    ctx.shadowColor = "transparent";
-    ctx.fillRect(w / 2 + nw / 2 + nameSize * 0.6, y - nameSize * 0.35, nameSize * 1.4, Math.max(2, nameSize * 0.08));
-    ctx.fillRect(w / 2 - nw / 2 - nameSize * 2, y - nameSize * 0.35, nameSize * 1.4, Math.max(2, nameSize * 0.08));
-  }
-  ctx.shadowColor = "transparent";
+  ctx.drawImage(backgroundLayer(canvas, o, w, h), 0, 0);
+  const t = layoutText(ctx, w, h, o);
+  if (!t) return null;
+  drawText(ctx, w, h, t, PALETTES[o.theme === "light" ? "light" : "dark"]);
+  return { x: t.cx / w, y: t.cy / h };
 }
 
 export async function renderJpeg(o, w, h) {
   await ensureFonts();
-  const c = document.createElement("canvas");
-  c.width = w;
-  c.height = h;
+  const c = makeCanvas(w, h);
   drawFrame(c, o);
+  layers.delete(c);
   return new Promise((res) => c.toBlob(res, "image/jpeg", 0.9));
 }
