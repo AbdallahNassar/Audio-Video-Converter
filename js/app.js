@@ -82,17 +82,18 @@ const state = {
 // Where the text actually landed in the last preview (after clamping).
 const shownPos = { landscape: null, portrait: null };
 
+const POS_KEY = "posV2";
 function readPos() {
   const ok = (p) => (p && Number.isFinite(p.x) && Number.isFinite(p.y) ? { x: p.x, y: p.y } : null);
   try {
-    const p = JSON.parse(prefs.get("pos", "{}")) || {};
+    const p = JSON.parse(prefs.get(POS_KEY, "{}")) || {};
     return { landscape: ok(p.landscape), portrait: ok(p.portrait) };
   } catch {
     return { landscape: null, portrait: null };
   }
 }
 function savePos() {
-  prefs.set("pos", JSON.stringify(state.pos));
+  prefs.set(POS_KEY, JSON.stringify(state.pos));
 }
 
 /* ---------- theme ---------- */
@@ -272,6 +273,10 @@ if ("ResizeObserver" in window) {
 }
 
 /* ---------- moving the text on the picture ---------- */
+const DRAG_THRESHOLD = 8;
+const CENTER_SNAP = 0.03;
+const snapCenterX = (x) => (Math.abs(x - 0.5) < CENTER_SNAP ? 0.5 : x);
+
 let drag = null;
 for (const shape of Object.keys(CANVAS)) {
   const c = $(CANVAS[shape]);
@@ -285,7 +290,7 @@ for (const shape of Object.keys(CANVAS)) {
   c.addEventListener("pointermove", (e) => {
     if (!drag || drag.id !== e.pointerId) return;
     drag.pos = {
-      x: drag.from.x + (e.clientX - drag.x) / drag.rect.width,
+      x: snapCenterX(drag.from.x + (e.clientX - drag.x) / drag.rect.width),
       y: drag.from.y + (e.clientY - drag.y) / drag.rect.height,
     };
     renderPreview();
@@ -293,11 +298,13 @@ for (const shape of Object.keys(CANVAS)) {
   const end = async (e) => {
     if (!drag || drag.id !== e.pointerId) return;
     const s = drag.shape;
-    const moved = Math.abs(e.clientX - drag.x) + Math.abs(e.clientY - drag.y) > 3;
+    const moved = Math.abs(e.clientX - drag.x) + Math.abs(e.clientY - drag.y) > DRAG_THRESHOLD;
+    const finalPos = drag.pos;
     drag = null;
     if (!moved) { renderPreview(); return; }
-    // Keep the clamped spot the user actually saw, not where the finger went.
-    state.pos[s] = shownPos[s];
+    // Keep the clamped spot the user actually saw, snapping near-center drags to exact 0.5.
+    const landed = shownPos[s] || finalPos;
+    state.pos[s] = landed ? { x: snapCenterX(landed.x), y: landed.y } : null;
     savePos();
     renderPreview();
   };

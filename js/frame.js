@@ -25,7 +25,7 @@ let fontsReady = null;
 export function ensureFonts() {
   if (!fontsReady) {
     fontsReady = Promise.all([
-      document.fonts.load('700 64px "Noto Nastaliq Urdu"', "درس الشيخ"),
+      document.fonts.load('700 64px "Noto Nastaliq Urdu"', "درس الشيخ ٠١٢٣٤٥٦٧٨٩"),
       document.fonts.load('700 32px "Almarai"', "الشيخ"),
     ]).catch(() => {});
   }
@@ -183,14 +183,50 @@ function backgroundLayer(canvas, o, w, h) {
 
 /* ---------- text ---------- */
 
+const ARABIC_INDIC = "٠١٢٣٤٥٦٧٨٩";
+const AR_LETTER = "[\\u0621-\\u065F\\u0670-\\u06D5\\u06FA-\\u06FF]";
+const AR_DIGIT_BOUNDARY_L = new RegExp(`(${AR_LETTER}) ([ ]*)([\\u0660-\\u0669])`, "g");
+const AR_DIGIT_BOUNDARY_R = new RegExp(`([\\u0660-\\u0669]) ([ ]*)(${AR_LETTER})`, "g");
+
+// Format display text for the video frame: convert standalone and Arabic-context ASCII digits
+// to Arabic-Indic (native to Noto Nastaliq Urdu) while leaving ASCII Latin tokens (MP3, v2,
+// COVID-19) intact, and widen the first space at Arabic<->digit boundaries without collapsing
+// extra user-typed spaces (so 1, 2, 3 spaces stay strictly wider in order).
+export function formatDisplayText(text) {
+  if (!text) return "";
+  const normalized = text.replace(/[\r\n\t]+/g, " ").trim();
+  const converted = normalized.replace(/[A-Za-z0-9]+(?:[-._][A-Za-z0-9]+)*/g, (tok) =>
+    /[A-Za-z]/.test(tok) ? tok : tok.replace(/[0-9]/g, (d) => ARABIC_INDIC[d.charCodeAt(0) - 48]),
+  );
+  return converted
+    .replace(AR_DIGIT_BOUNDARY_L, "$1\u2002$2$3")
+    .replace(AR_DIGIT_BOUNDARY_R, "$1\u2002$2$3");
+}
+
+function inkMetrics(ctx, text) {
+  const m = ctx.measureText(text);
+  const left = m.actualBoundingBoxLeft;
+  const right = m.actualBoundingBoxRight;
+  if (Number.isFinite(left) && Number.isFinite(right) && left + right > 0) {
+    return { offset: (left - right) / 2, width: left + right };
+  }
+  return { offset: 0, width: m.width };
+}
+
 function wrap(ctx, text, maxW, maxLines) {
-  const words = text.split(/\s+/).filter(Boolean);
+  const normalized = text.replace(/[\r\n\t]+/g, " ").trim();
+  if (!normalized) return [];
+  const parts = normalized.split(/([ \u00A0\u2002\u2003\u2009]+)/);
   const lines = [];
-  let cur = "";
-  for (const word of words) {
-    const test = cur ? `${cur} ${word}` : word;
-    if (ctx.measureText(test).width <= maxW || !cur) cur = test;
-    else {
+  let cur = parts[0];
+  for (let i = 1; i < parts.length; i += 2) {
+    const sep = parts[i];
+    const word = parts[i + 1];
+    if (!word) continue;
+    const test = cur + sep + word;
+    if (ctx.measureText(test).width <= maxW) {
+      cur = test;
+    } else {
       lines.push(cur);
       cur = word;
     }
@@ -198,7 +234,7 @@ function wrap(ctx, text, maxW, maxLines) {
   if (cur) lines.push(cur);
   if (lines.length > maxLines) {
     const kept = lines.slice(0, maxLines);
-    kept[maxLines - 1] += "…";
+    kept[maxLines - 1] = kept[maxLines - 1].trimEnd() + "…";
     return kept;
   }
   return lines;
@@ -211,8 +247,8 @@ const clamp = (v, lo, hi) => (lo > hi ? (lo + hi) / 2 : Math.min(hi, Math.max(lo
  * fraction of the picture ({x, y} in 0..1); without it the block sits low.
  */
 function layoutText(ctx, w, h, o) {
-  const title = o.textMode !== "none" ? (o.title || "").trim() : "";
-  const name = o.textMode === "both" ? (o.name || "").trim() : "";
+  const title = o.textMode !== "none" ? formatDisplayText(o.title || "") : "";
+  const name = o.textMode === "both" ? formatDisplayText(o.name || "") : "";
   if (!title && !name) return null;
   const portrait = h > w;
   const unit = Math.min(w, h);
@@ -222,16 +258,17 @@ function layoutText(ctx, w, h, o) {
   const titleFont = `700 ${titleSize}px "Noto Nastaliq Urdu", "Almarai", serif`;
   const nameFont = `400 ${nameSize}px "Noto Nastaliq Urdu", "Almarai", serif`;
   ctx.direction = "rtl";
+  ctx.textAlign = "center";
   ctx.font = titleFont;
   // leave side room in landscape so the text can move left and right
   const maxW = (w - pad * 2) * (portrait ? 1 : 0.8);
   const lines = title ? wrap(ctx, title, maxW, 3) : [];
   let blockW = 0;
-  for (const ln of lines) blockW = Math.max(blockW, ctx.measureText(ln).width);
+  for (const ln of lines) blockW = Math.max(blockW, inkMetrics(ctx, ln).width);
   let nameW = 0;
   if (name) {
     ctx.font = nameFont;
-    nameW = ctx.measureText(name).width;
+    nameW = inkMetrics(ctx, name).width;
     blockW = Math.max(blockW, nameW + nameSize * 4.4);
   }
   const lineH = titleSize * 2.1;
@@ -274,19 +311,23 @@ function drawText(ctx, w, h, t, pal) {
   ctx.shadowOffsetY = t.titleSize * 0.04;
   ctx.font = t.titleFont;
   ctx.fillStyle = pal.text;
-  t.lines.forEach((ln, i) => ctx.fillText(ln, t.cx, top + t.titleSize * 1.5 + i * t.lineH));
+  t.lines.forEach((ln, i) => {
+    const { offset } = inkMetrics(ctx, ln);
+    ctx.fillText(ln, t.cx + offset, top + t.titleSize * 1.5 + i * t.lineH);
+  });
   if (t.name) {
     ctx.font = t.nameFont;
     ctx.fillStyle = pal.accent;
+    const nm = inkMetrics(ctx, t.name);
     const y = top + t.lines.length * t.lineH + t.nameSize * 2.2;
-    ctx.fillText(t.name, t.cx, y);
+    ctx.fillText(t.name, t.cx + nm.offset, y);
     ctx.shadowColor = "transparent";
-    // short rule on each side of the name
+    // short rule on each side of the name, symmetric around visible ink
     const len = t.nameSize * 1.4;
     const th = Math.max(2, t.nameSize * 0.08);
     const ry = y - t.nameSize * 0.35;
-    ctx.fillRect(t.cx + t.nameW / 2 + t.nameSize * 0.6, ry, len, th);
-    ctx.fillRect(t.cx - t.nameW / 2 - t.nameSize * 0.6 - len, ry, len, th);
+    ctx.fillRect(t.cx + nm.width / 2 + t.nameSize * 0.6, ry, len, th);
+    ctx.fillRect(t.cx - nm.width / 2 - t.nameSize * 0.6 - len, ry, len, th);
   }
   ctx.shadowColor = "transparent";
   ctx.shadowBlur = 0;

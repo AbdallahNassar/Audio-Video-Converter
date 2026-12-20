@@ -1,5 +1,5 @@
 // Offline app shell + separate WASM core cache + Android "share to" target.
-const SHELL_CACHE = "dv-v9";
+const SHELL_CACHE = "dv-v10";
 const CORE_CACHE = "dv-core-0.12.9";
 const SHARE_CACHE = "dv-share";
 
@@ -9,8 +9,10 @@ const SHELL = [
   "vendor/ffmpeg/index.js", "vendor/ffmpeg/classes.js", "vendor/ffmpeg/const.js",
   "vendor/ffmpeg/errors.js", "vendor/ffmpeg/types.js", "vendor/ffmpeg/utils.js", "vendor/ffmpeg/worker.js",
   "vendor/core/ffmpeg-core.js",
-  "assets/fonts/almarai-400-arabic.woff2", "assets/fonts/almarai-700-arabic.woff2",
-  "assets/fonts/almarai-800-arabic.woff2", "assets/fonts/nastaliq-arabic.woff2",
+  "assets/fonts/almarai-400-arabic.woff2", "assets/fonts/almarai-400-latin.woff2",
+  "assets/fonts/almarai-700-arabic.woff2", "assets/fonts/almarai-700-latin.woff2",
+  "assets/fonts/almarai-800-arabic.woff2", "assets/fonts/almarai-800-latin.woff2",
+  "assets/fonts/nastaliq-arabic.woff2",
   "manifest.webmanifest", "icons/icon-192.png", "icons/icon-512.png",
 ];
 
