@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>قياس سرعة التصدير</title>
+<style>
+  body { font: 16px/1.6 system-ui, sans-serif; margin: 0; padding: 20px; background: #1b1512; color: #f1e6d6; }
+  label, button { display: block; width: 100%; box-sizing: border-box; padding: 14px; margin: 12px 0; border: 0; border-radius: 12px; background: #d4a259; color: #1b1512; font: inherit; font-weight: 700; text-align: center; }
+  input { display: none; }
+  pre { direction: ltr; text-align: left; white-space: pre-wrap; font-size: 13px; background: #261e19; padding: 12px; border-radius: 12px; }
+</style>
+<h1>قياس سرعة التصدير</h1>
+<p>اختار نفس الفيديو اللي كان بطيء، وسيب الصفحة قدامك لحد ما يكتب "خلص". بعدين دوس "انسخ النتيجة" وابعتها.</p>
+<label>اختار الفيديو<input id="file" type="file" accept="video/*"></label>
+<button id="copy" type="button">انسخ النتيجة</button>
+<pre id="out"></pre>
+<script type="module">
+import { Input, BlobSource, ALL_FORMATS, VideoSampleSink } from "./vendor/mediabunny/mediabunny.min.mjs";
+import { drawCaptionOverlay, captionVisualStateKey, ensureCaptionFonts, ensureWordTimings, SAMPLE_CUES } from "./js/captions.js";
+import { mediaRect } from "./js/framing.js";
+import { H264_CODECS, waitForQueue, flushEncoder } from "./js/h264.js";
+
+const FPS = 30;
+const FRAMES = Number(new URLSearchParams(location.search).get("n")) || 60;
+const out = document.getElementById("out");
+const say = (line) => { out.textContent += line + "\n"; };
+const captionOpts = { styleId: "karaoke", langMode: "both" };
+// One cue per 2 seconds, so the highlighted word changes the way it does in a real export.
+const cues = Array.from({ length: Math.ceil(FRAMES / FPS / 2) + 1 }, (_, n) =>
+  ensureWordTimings({ ...SAMPLE_CUES[n % SAMPLE_CUES.length], id: `c${n}`, start: n * 2, end: n * 2 + 2, words: null, enWords: null }));
+
+async function h264(width, height) {
+  for (const codec of H264_CODECS) {
+    const config = { codec, width, height, bitrate: 5_000_000, framerate: FPS, avc: { format: "avc" } };
+    const res = await VideoEncoder.isConfigSupported(config).catch(() => null);
+    if (res?.supported) return res.config;
+  }
+  throw new Error("h264-unsupported");
+}
+
+function canvas2d(width, height, alpha = false) {
+  const canvas = Object.assign(document.createElement("canvas"), { width, height });
+  return { canvas, ctx: canvas.getContext("2d", { alpha }) };
+}
+
+// A caption layer that is redrawn only when its look changes.
+function captionLayer(width, height) {
+  const layer = canvas2d(width, height, true);
+  let key = null;
+  return {
+    canvas: layer.canvas,
+    update(t) {
+      const next = captionVisualStateKey(cues, t, captionOpts);
+      if (next === key) return false;
+      key = next;
+      layer.ctx.clearRect(0, 0, width, height);
+      drawCaptionOverlay(layer.ctx, width, height, cues, t, captionOpts);
+      return true;
+    },
+  };
+}
+
+function glCompositor(width, height) {
+  const canvas = Object.assign(document.createElement("canvas"), { width, height });
+  const gl = canvas.getContext("webgl2", { alpha: false, antialias: false });
+  if (!gl) throw new Error("webgl2-unsupported");
+  const program = gl.createProgram();
+  for (const [type, source] of [
+    [gl.VERTEX_SHADER, `#version 300 es
+      uniform vec4 rect; out vec2 uv;
+      void main() {
+        uv = vec2(gl_VertexID & 1, gl_VertexID >> 1);
+        vec2 p = rect.xy + uv * rect.zw;
+        gl_Position = vec4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0);
+      }`],
+    [gl.FRAGMENT_SHADER, `#version 300 es
+      precision mediump float; uniform sampler2D tex; in vec2 uv; out vec4 color;
+      void main() { color = texture(tex, uv); }`],
+  ]) {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    gl.attachShader(program, shader);
+  }
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error("webgl-link-failed");
+  gl.useProgram(program);
+  const rect = gl.getUniformLocation(program, "rect");
+  const texture = () => {
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    return tex;
+  };
+  const video = texture();
+  const caption = texture();
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+  gl.viewport(0, 0, width, height);
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  return {
+    canvas,
+    draw(frame, dest, layer, changed) {
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.bindTexture(gl.TEXTURE_2D, video);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
+      gl.uniform4f(rect, dest.x / width, dest.y / height, dest.w / width, dest.h / height);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      gl.bindTexture(gl.TEXTURE_2D, caption);
+      if (changed) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, layer);
+      gl.uniform4f(rect, 0, 0, 1, 1);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    },
+  };
+}
+
+async function run(file, mode, { width = 1080, height = 1920 } = {}) {
+  const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
+  const track = await input.getPrimaryVideoTrack();
+  const srcW = await track.getDisplayWidth();
+  const srcH = await track.getDisplayHeight();
+  const first = await track.getFirstTimestamp();
+  const sink = new VideoSampleSink(track);
+  let encoder = null;
+  let failure = null;
+  let chunks = 0;
+  if (mode !== "decode" && mode !== "draw") {
+    encoder = new VideoEncoder({ output: () => { chunks++; }, error: (e) => { failure = e; } });
+    encoder.configure(await h264(width, height));
+  }
+  const gl = mode === "webgl" ? glCompositor(width, height) : null;
+  const { canvas, ctx } = canvas2d(width, height);
+  const layer = captionLayer(width, height);
+  const dest = mediaRect(width, height, srcW, srcH);
+  // The part of the source that lands inside the output.
+  const scale = dest.w / srcW;
+  const crop = { x: Math.max(0, -dest.x / scale), y: Math.max(0, -dest.y / scale), w: Math.min(srcW, width / scale), h: Math.min(srcH, height / scale) };
+  const times = Array.from({ length: FRAMES }, (_, n) => first + n / FPS + 0.001);
+  let n = 0;
+  let last = null;
+  const started = performance.now();
+  try {
+    for await (const sample of sink.samplesAtTimestamps(times)) {
+      if (sample) { last?.close(); last = sample; }
+      const t = n / FPS;
+      let source = canvas;
+      if (mode === "draw" || mode === "encode" || mode === "captions" || mode === "cached" || mode === "crop") {
+        ctx.fillStyle = "#000";
+        ctx.fillRect(0, 0, width, height);
+        if (mode === "crop") last.draw(ctx, crop.x, crop.y, crop.w, crop.h, 0, 0, width, height);
+        else last.draw(ctx, dest.x, dest.y, dest.w, dest.h);
+      }
+      if (mode === "captions") drawCaptionOverlay(ctx, width, height, cues, t, captionOpts);
+      if (mode === "cached" || mode === "crop") { layer.update(t); ctx.drawImage(layer.canvas, 0, 0); }
+      if (mode === "webgl") {
+        const changed = layer.update(t);
+        const frame = last.toVideoFrame();
+        gl.draw(frame, dest, layer.canvas, changed);
+        frame.close();
+        source = gl.canvas;
+      }
+      if (encoder) {
+        await waitForQueue(encoder, 6, () => { if (failure) throw failure; });
+        const stamp = { timestamp: Math.round((n * 1e6) / FPS), duration: Math.round(1e6 / FPS) };
+        let frame;
+        if (mode === "direct") {
+          // The decoded frame goes straight to the encoder, which scales it to the output size.
+          const decoded = last.toVideoFrame();
+          frame = new VideoFrame(decoded, stamp);
+          decoded.close();
+        } else {
+          frame = new VideoFrame(source, stamp);
+        }
+        encoder.encode(frame, { keyFrame: n % 60 === 0 });
+        frame.close();
+      }
+      n++;
+    }
+    if (encoder) await flushEncoder(encoder);
+    if (failure) throw failure;
+    if (encoder && !chunks) throw new Error("no-output");
+    return (performance.now() - started) / n;
+  } finally {
+    last?.close();
+    try { encoder?.close(); } catch {}
+    input.dispose();
+  }
+}
+
+const TESTS = [
+  ["A current+captions", "captions"],
+  ["B current, no captions", "encode"],
+  ["C read only", "decode"],
+  ["D read+draw", "draw"],
+  ["E cached captions", "cached"],
+  ["F cached+crop", "crop"],
+  ["G webgl+cached", "webgl"],
+  ["H no drawing", "direct"],
+  ["I 720p cached+crop", "crop", { width: 720, height: 1280 }],
+];
+
+document.getElementById("file").addEventListener("change", async (event) => {
+  const file = event.target.files[0];
+  if (!file) return;
+  out.textContent = "";
+  try {
+    await ensureCaptionFonts();
+    const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
+    const track = await input.getPrimaryVideoTrack();
+    const stats = await track.computePacketStats(90);
+    say(`${await track.getDisplayWidth()}x${await track.getDisplayHeight()} rot${await track.getRotation()} ${await track.getCodecParameterString()} ${stats.averagePacketRate.toFixed(1)}fps hdr=${await track.hasHighDynamicRange()}`);
+    say(`${(file.size / 1048576).toFixed(0)}MB cores=${navigator.hardwareConcurrency} ${navigator.userAgent.match(/OS [\d_]+|Version\/[\d.]+|Chrome\/\d+/g)?.join(" ") || ""}`);
+    input.dispose();
+    say(`${FRAMES} frames per test, ms per frame:`);
+    for (const [name, mode, size] of TESTS) {
+      try {
+        const ms = await run(file, mode, size);
+        say(`${name}: ${ms.toFixed(1)} ms = ${(1000 / ms).toFixed(1)} fps`);
+      } catch (error) {
+        say(`${name}: failed ${error.message}`);
+      }
+    }
+    say("خلص");
+  } catch (error) {
+    say(`failed: ${error.message}`);
+  }
+});
+
+document.getElementById("copy").addEventListener("click", () => navigator.clipboard.writeText(out.textContent));
+</script>
+</html>

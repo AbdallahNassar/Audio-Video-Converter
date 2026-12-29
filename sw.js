@@ -1,5 +1,5 @@
 // Offline app shell + separate WASM core cache + Android "share to" target.
-const SHELL_CACHE = "dv-v16";
+const SHELL_CACHE = "dv-v17";
 const CORE_CACHE = "dv-core-0.12.9";
 const SHARE_CACHE = "dv-share";
 
@@ -64,7 +64,8 @@ self.addEventListener("fetch", (e) => {
     return;
   }
 
-  if (e.request.method !== "GET" || url.pathname.includes("samples-dev")) return;
+  // bench.html stays out of the cache, or it would replace the cached app page.
+  if (e.request.method !== "GET" || url.pathname.includes("samples-dev") || url.pathname.endsWith("/bench.html")) return;
 
   if (url.pathname.includes("/vendor/core/")) {
     e.respondWith((async () => {
