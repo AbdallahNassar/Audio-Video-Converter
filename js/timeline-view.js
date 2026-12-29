@@ -5,7 +5,7 @@ const byId = (id) => document.getElementById(id);
 const clamp = (value, max) => Math.max(0, Math.min(max, value));
 const SCALES = [0, 12, 24, 48, 96, 192];
 
-export function bindTimelineView({ seek, move, select }) {
+export function bindTimelineView({ seek, move, select, trim }) {
   const panel = byId("editTimeline");
   const scroll = byId("timelineScroll");
   const sheet = byId("timelineSheet");
@@ -20,6 +20,98 @@ export function bindTimelineView({ seek, move, select }) {
   let model;
   let drag;
   let lastTime = 0;
+  let scrub = null; // pointer id while the playhead is being dragged
+  let trimming = null; // { edge, pointer, startX, time }
+
+  const timeAt = (clientX) => {
+    const rect = sheet.getBoundingClientRect();
+    return clamp((clientX - rect.left) / rect.width * model.duration, model.duration);
+  };
+
+  // Keeps a zoomed timeline moving while a finger is held near either side.
+  function edgeScroll(clientX) {
+    const rect = scroll.getBoundingClientRect();
+    if (clientX > rect.right - 28) scroll.scrollLeft += 14;
+    else if (clientX < rect.left + 28) scroll.scrollLeft -= 14;
+  }
+
+  const knob = document.createElement("i");
+  knob.className = "timeline-knob";
+  knob.setAttribute("aria-hidden", "true");
+  playhead.append(knob);
+
+  for (const target of [ruler, playhead]) {
+    target.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 || !model?.duration || drag || trimming) return;
+      e.preventDefault();
+      scrub = e.pointerId;
+      sheet.setPointerCapture(e.pointerId);
+      seek(timeAt(e.clientX));
+    });
+  }
+
+  const shade = document.createElement("i");
+  shade.className = "timeline-shade";
+  shade.hidden = true;
+  sheet.append(shade);
+
+  const limit = (edge, time) => edge === "start"
+    ? Math.max(0, Math.min(time, model.duration - 0.5))
+    : Math.min(model.duration, Math.max(time, 0.5));
+
+  const handles = ["start", "end"].map((edge) => {
+    const handle = document.createElement("button");
+    handle.type = "button";
+    handle.className = `timeline-trim is-${edge}`;
+    handle.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 || drag || trimming) return;
+      e.preventDefault();
+      const offset = timeAt(e.clientX) - (edge === "start" ? 0 : model.duration);
+      trimming = { edge, pointer: e.pointerId, startX: e.clientX, offset, time: null };
+      handle.setPointerCapture(e.pointerId);
+    });
+    handle.addEventListener("pointermove", (e) => {
+      if (trimming?.pointer !== e.pointerId) return;
+      if (trimming.time === null && Math.abs(e.clientX - trimming.startX) < 4) return;
+      edgeScroll(e.clientX);
+      // The finger grabbed somewhere inside the handle, not exactly on the edge.
+      trimming.time = limit(edge, timeAt(e.clientX) - trimming.offset);
+      placeTrim(edge, trimming.time);
+      seek(trimming.time);
+    });
+    handle.addEventListener("pointerup", (e) => {
+      if (trimming?.pointer !== e.pointerId) return;
+      const { time } = trimming;
+      endTrim();
+      if (time !== null) trim(edge, time);
+    });
+    handle.addEventListener("pointercancel", endTrim);
+    handle.addEventListener("keydown", (e) => {
+      const inward = edge === "start" ? "ArrowRight" : "ArrowLeft";
+      if (e.key !== inward) return;
+      e.preventDefault();
+      const step = e.shiftKey ? 1 : 0.5;
+      trim(edge, limit(edge, edge === "start" ? step : model.duration - step));
+    });
+    sheet.append(handle);
+    return handle;
+  });
+
+  function placeTrim(edge, time) {
+    const handle = handles[edge === "start" ? 0 : 1];
+    handle.style.left = percent(time);
+    shade.hidden = false;
+    shade.style.left = percent(edge === "start" ? 0 : time);
+    shade.style.width = percent(edge === "start" ? time : model.duration - time);
+  }
+
+  function endTrim() {
+    trimming = null;
+    shade.hidden = true;
+    handles[0].style.left = "0%";
+    handles[1].style.left = "100%";
+  }
+  endTrim();
 
   function block(track, item) {
     const button = document.createElement("button");
@@ -56,7 +148,7 @@ export function bindTimelineView({ seek, move, select }) {
       if (drag?.moved) return;
       e.stopPropagation();
       if (track === "main") select(item);
-      seek(item.start);
+      seek(e.detail ? timeAt(e.clientX) : item.start);
     });
     return button;
   }
@@ -94,8 +186,14 @@ export function bindTimelineView({ seek, move, select }) {
   }
 
   sheet.addEventListener("pointermove", (e) => {
-    if (drag?.pointer === e.pointerId) updateDrag(e.clientX);
+    if (scrub === e.pointerId) {
+      edgeScroll(e.clientX);
+      seek(timeAt(e.clientX));
+    } else if (drag?.pointer === e.pointerId) updateDrag(e.clientX);
   });
+  for (const type of ["pointerup", "pointercancel"]) {
+    sheet.addEventListener(type, (e) => { if (scrub === e.pointerId) scrub = null; });
+  }
   sheet.addEventListener("pointercancel", (e) => {
     if (drag?.pointer !== e.pointerId) return;
     drag = null;
@@ -111,8 +209,7 @@ export function bindTimelineView({ seek, move, select }) {
   });
   sheet.addEventListener("click", (e) => {
     if (!model?.duration || e.target.closest("button")) return;
-    const rect = sheet.getBoundingClientRect();
-    seek(clamp((e.clientX - rect.left) / rect.width * model.duration, model.duration));
+    seek(timeAt(e.clientX));
   });
 
   function renderRuler() {
@@ -141,6 +238,9 @@ export function bindTimelineView({ seek, move, select }) {
     byId("timelineUndo").disabled = !data.undo;
     byId("timelineRemove").disabled = !data.selected || data.main.length < 2;
     renderRuler();
+    handles[0].setAttribute("aria-label", t("trimStartHandle"));
+    handles[1].setAttribute("aria-label", t("trimEndHandle"));
+    for (const handle of handles) handle.hidden = !data.canTrim;
     for (const [track, row] of Object.entries(rows)) {
       row.replaceChildren(...data[track].map((item) => block(track, item)));
       if (!data[track].length && data.actions[track]) {

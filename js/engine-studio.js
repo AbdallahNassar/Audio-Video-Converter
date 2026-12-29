@@ -253,7 +253,7 @@ export async function renderStillWithCaptions({
   const workCanvas = document.createElement("canvas");
   workCanvas.width = w;
   workCanvas.height = h;
-  const ctx = workCanvas.getContext("2d");
+  const ctx = workCanvas.getContext("2d", { alpha: false });
 
   let encErr = null;
   let firstChunk = true;
@@ -335,19 +335,55 @@ export async function renderEditedVideo(options) {
   }
   await Promise.all([ensureFonts(), ensureCaptionFonts()]);
 
-  const decoded = await openDecodedSource(options.videoFile);
+  // iOS drops the codecs of a page that goes to the background.
+  let wasHidden = document.visibilityState === "hidden";
+  const watch = () => { wasHidden ||= document.visibilityState === "hidden"; };
+  document.addEventListener("visibilitychange", watch);
+  try {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await renderOnce(options);
+      } catch (error) {
+        if (options.signal?.aborted) throw new Error("cancelled");
+        if (attempt > 0 || !wasHidden) throw error;
+        console.warn("Export interrupted in the background, starting again:", error);
+        await whenVisible(options.signal);
+        wasHidden = false;
+      }
+    }
+  } finally {
+    document.removeEventListener("visibilitychange", watch);
+  }
+}
+
+function whenVisible(signal) {
+  if (document.visibilityState === "visible") return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const finish = () => {
+      if (document.visibilityState !== "visible" && !signal?.aborted) return;
+      document.removeEventListener("visibilitychange", finish);
+      signal?.removeEventListener("abort", finish);
+      if (signal?.aborted) reject(new Error("cancelled"));
+      else resolve();
+    };
+    document.addEventListener("visibilitychange", finish);
+    signal?.addEventListener("abort", finish);
+  });
+}
+
+async function renderOnce(options) {
+  const reopen = () => openDecodedSource(options.videoFile);
+  const decoded = await reopen();
   let fastError = null;
   if (decoded) {
     try {
-      return await encodeEditedVideo(decoded, options);
+      return await encodeEditedVideo(decoded, options, reopen);
     } catch (error) {
       if (options.signal?.aborted) throw new Error("cancelled");
-      // Seeking would feed the same encoder, so it cannot help with a stall.
-      if (error.message === ENCODER_STALLED) throw error;
+      // Seeking is far slower and feeds the same encoder, so it only helps when nothing decoded.
+      if (error.message === ENCODER_STALLED || error.framesDone !== 0) throw error;
       console.warn("Fast video decode failed, seeking instead:", error);
       fastError = error;
-    } finally {
-      decoded.close();
     }
   }
   let seeking = null;
@@ -357,8 +393,6 @@ export async function renderEditedVideo(options) {
   } catch (error) {
     if (fastError && !options.signal?.aborted) error.message += ` (fast: ${fastError.message})`;
     throw error;
-  } finally {
-    seeking?.close();
   }
 }
 
@@ -372,8 +406,9 @@ async function encodeEditedVideo(source, {
   stageKey = "frame-original",
   muxKey = "mux-original",
   onStage,
+  onTiming,
   signal,
-}) {
+}, reopen = null) {
   const srcW = source.width || 1080;
   const srcH = source.height || 1920;
 
@@ -418,7 +453,8 @@ async function encodeEditedVideo(source, {
   const canvas = document.createElement("canvas");
   canvas.width = outW;
   canvas.height = outH;
-  const ctx = canvas.getContext("2d");
+  // Opaque: WebKit hands an opaque canvas to the encoder far faster.
+  const ctx = canvas.getContext("2d", { alpha: false });
 
   let encErr = null;
   let firstChunk = true;
@@ -431,48 +467,67 @@ async function encodeEditedVideo(source, {
   });
 
   onStage?.(stageKey, 0);
+  let current = source;
+  let i = 0;
+  const started = performance.now();
   try {
     encoder.configure(config);
     const keyframeEvery = fps * 2;
     const dest = mediaRect(outW, outH, srcW, srcH, framing);
-    const times = (function* () {
-      for (let i = 0; i < totalFrames; i++) yield mapEditedToSource(timeline, i / fps).srcTime;
-    })();
+    const timesFrom = function* (start) {
+      for (let n = start; n < totalFrames; n++) yield mapEditedToSource(timeline, n / fps).srcTime;
+    };
 
-    let i = 0;
-    for await (const drawSource of source.frames(times)) {
-      if (signal?.aborted) throw new Error("cancelled");
-      if (encErr) throw encErr;
-      await waitForQueue(encoder, 6, () => {
+    // A decoder that dies part way is reopened and carries on from the same frame.
+    for (let failures = 0; ;) {
+      const resumedAt = i;
+      try {
+        for await (const drawSource of current.frames(timesFrom(i))) {
+          if (signal?.aborted) throw new Error("cancelled");
+          if (encErr) throw encErr;
+          await waitForQueue(encoder, 6, () => {
+            if (signal?.aborted) throw new Error("cancelled");
+            if (encErr) throw encErr;
+          });
+
+          const t = i / fps;
+          const mapped = mapEditedToSource(timeline, t);
+
+          ctx.fillStyle = FRAME_MATTE;
+          ctx.fillRect(0, 0, outW, outH);
+          drawSource(ctx, dest.x, dest.y, dest.w, dest.h);
+
+          // Smooth fade dip across cut boundaries when transition === "fade"
+          if (mapped.fadeAlpha < 0.995) {
+            ctx.fillStyle = `rgba(0,0,0,${(1 - mapped.fadeAlpha).toFixed(3)})`;
+            ctx.fillRect(0, 0, outW, outH);
+          }
+
+          if (cues.length) {
+            drawCaptionOverlay(ctx, outW, outH, cues, t, captionOpts);
+          }
+
+          const vf = new VideoFrame(canvas, { timestamp: i * frameUs, duration: frameUs });
+          encoder.encode(vf, { keyFrame: i % keyframeEvery === 0 });
+          vf.close();
+
+          if (i % 6 === 0 || i === totalFrames - 1) {
+            onStage?.(stageKey, (i + 1) / totalFrames);
+          }
+          i += 1;
+        }
+        break;
+      } catch (error) {
         if (signal?.aborted) throw new Error("cancelled");
-        if (encErr) throw encErr;
-      });
-
-      const t = i / fps;
-      const mapped = mapEditedToSource(timeline, t);
-
-      ctx.fillStyle = FRAME_MATTE;
-      ctx.fillRect(0, 0, outW, outH);
-      drawSource(ctx, dest.x, dest.y, dest.w, dest.h);
-
-      // Smooth fade dip across cut boundaries when transition === "fade"
-      if (mapped.fadeAlpha < 0.995) {
-        ctx.fillStyle = `rgba(0,0,0,${(1 - mapped.fadeAlpha).toFixed(3)})`;
-        ctx.fillRect(0, 0, outW, outH);
+        failures = i > resumedAt ? 1 : failures + 1;
+        if (!reopen || encErr || error.message === ENCODER_STALLED || failures > 2) throw error;
+        console.warn(`Video decode stopped at frame ${i}, reopening:`, error);
+        current.close();
+        current = null;
+        await whenVisible(signal);
+        current = await reopen();
+        if (!current) throw error;
       }
-
-      if (cues.length) {
-        drawCaptionOverlay(ctx, outW, outH, cues, t, captionOpts);
-      }
-
-      const vf = new VideoFrame(canvas, { timestamp: i * frameUs, duration: frameUs });
-      encoder.encode(vf, { keyFrame: i % keyframeEvery === 0 });
-      vf.close();
-
-      if (i % 6 === 0 || i === totalFrames - 1) {
-        onStage?.(stageKey, (i + 1) / totalFrames);
-      }
-      i += 1;
     }
 
     await flushEncoder(encoder);
@@ -483,8 +538,14 @@ async function encodeEditedVideo(source, {
     muxAudioPackets(muxer, m4aBytes);
     muxer.finalize();
     onStage?.(muxKey, 1);
+    const seconds = (performance.now() - started) / 1000;
+    onTiming?.({ frames: totalFrames, seconds });
     return new Blob([target.buffer], { type: "video/mp4" });
+  } catch (error) {
+    error.framesDone = i;
+    throw error;
   } finally {
+    current?.close();
     try { encoder.close(); } catch {}
     canvas.width = canvas.height = 0;
   }

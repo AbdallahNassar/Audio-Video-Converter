@@ -168,7 +168,8 @@ async function run(inst, args, { onTime, duration, probe = false } = {}) {
     if (t > 0) onTime(Math.min(1, t / duration));
   };
   try {
-    const code = await inst.exec(args);
+    // The log level outlives a run, and a probe after "-loglevel warning" would see nothing.
+    const code = await inst.exec(probe ? ["-loglevel", "info", ...args] : args);
     return { code, log: lines.join("\n") };
   } finally {
     slot.log = null;
@@ -766,6 +767,47 @@ export async function prepareStudioAudio({
     await inst.deleteDir(inDir1).catch(() => {});
     await inst.unmount(inDir2).catch(() => {});
     await inst.deleteDir(inDir2).catch(() => {});
+    await inst.deleteDir(work).catch(() => {});
+    releaseWorker(inst);
+  }
+}
+
+/** The sound of a video file as M4A bytes. AAC is copied as it is, anything else is re-encoded. */
+export async function extractAudio(file, onProgress) {
+  const inst = await acquireWorker();
+  const job = `ext_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const inDir = `/in_${job}`;
+  const work = `/w_${job}`;
+  const out = `${work}/out.m4a`;
+  let staged = null;
+  await inst.createDir(work);
+  try {
+    staged = await stageAudio(inst, file, work, inDir, null);
+    let probe = parseProbe((await run(inst, ["-hide_banner", "-i", staged.path], { probe: true })).log);
+    if (!probe.duration && staged.mounted) {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const memPath = `${work}/in${fileExt(file)}`;
+      await inst.writeFile(memPath, bytes);
+      staged = { path: memPath, mounted: false, memPath, bytes };
+      probe = parseProbe((await run(inst, ["-hide_banner", "-i", staged.path], { probe: true })).log);
+    }
+    if (!probe.hasAudio) throw new EngineError(probe.hasVideo ? "no-audio-track" : "not-audio");
+    const onTime = (x) => onProgress?.(x);
+    const base = ["-hide_banner", "-loglevel", "warning", "-stats", "-i", staged.path, "-map", "0:a:0", "-vn"];
+    let result = probe.isAacLc
+      ? await run(inst, [...base, "-c:a", "copy", out], { duration: probe.duration, onTime })
+      : null;
+    if (result?.code !== 0) {
+      result = await run(inst, ["-y", ...base, "-c:a", "aac", "-aac_coder", "fast", "-b:a", "128k", out],
+        { duration: probe.duration, onTime });
+    }
+    if (result.code !== 0) throw new EngineError("audio-failed", result.log);
+    return await inst.readFile(out);
+  } finally {
+    await inst.deleteFile(out).catch(() => {});
+    if (staged?.memPath) await inst.deleteFile(staged.memPath).catch(() => {});
+    await inst.unmount(inDir).catch(() => {});
+    await inst.deleteDir(inDir).catch(() => {});
     await inst.deleteDir(work).catch(() => {});
     releaseWorker(inst);
   }

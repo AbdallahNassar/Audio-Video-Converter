@@ -4,6 +4,11 @@
 let segCounter = 1;
 const nextSegId = () => `seg_${segCounter++}`;
 
+/** Keep new ids clear of ones restored from an earlier visit. */
+export function reserveSegmentIds(segments) {
+  for (const s of segments) segCounter = Math.max(segCounter, (Number(String(s.id).slice(4)) || 0) + 1);
+}
+
 export function createTimeline(duration) {
   const d = Math.max(0, Number(duration) || 0);
   return {
@@ -167,6 +172,34 @@ export function trimEndAtEditTime(tl, editTime) {
     }
   }
   return { ok: false };
+}
+
+/**
+ * Remove everything before (edge "start") or after (edge "end") `editTime`, across
+ * as many segments as that covers, as one undo step.
+ */
+export function trimEdge(tl, edge, editTime) {
+  const total = editedDuration(tl);
+  const from = edge === "start" ? editTime : 0;
+  const to = edge === "start" ? total : editTime;
+  if (total - (to - from) < 0.05 || to - from < 0.5) return { ok: false };
+  const kept = [];
+  for (const r of getSegmentRanges(tl)) {
+    const a = Math.max(r.editStart, from);
+    const b = Math.min(r.editEnd, to);
+    if (b - a < 0.05) continue;
+    kept.push({
+      id: r.id,
+      srcStart: +(r.srcStart + a - r.editStart).toFixed(3),
+      srcEnd: +(r.srcStart + b - r.editStart).toFixed(3),
+    });
+  }
+  if (!kept.length) return { ok: false };
+  pushUndo(tl);
+  tl.segments = kept;
+  return edge === "start"
+    ? { ok: true, cutStart: 0, cutEnd: from }
+    : { ok: true, cutStart: to, cutEnd: total };
 }
 
 /**

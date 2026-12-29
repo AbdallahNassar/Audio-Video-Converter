@@ -596,6 +596,7 @@ button.row:active { background: var(--light-soft); }
   cursor: pointer;
 }
 .link + .link { background: transparent; color: var(--muted); font-weight: 700; }
+a.link { text-decoration: none; }
 .row-image .row-buttons { gap: 4px; }
 .row-image .link { padding: 0 10px; }
 
@@ -1912,6 +1913,7 @@ textarea:focus {
   overflow-y: hidden;
   overscroll-behavior-inline: contain;
   scrollbar-color: var(--muted) var(--surface-2);
+  padding-inline: 10px; /* room for the playhead knob at either end */
 }
 .timeline-sheet {
   position: relative;
@@ -1980,6 +1982,60 @@ textarea:focus {
   background: var(--text);
   box-shadow: 0 0 0 1px var(--ground);
   transform: translateX(-1px);
+  pointer-events: none;
+}
+.timeline-ruler { touch-action: none; cursor: ew-resize; }
+/* The finger target is much wider than the line it moves. */
+.timeline-knob {
+  position: absolute;
+  top: -23px;
+  left: -15px;
+  width: 32px;
+  height: 27px;
+  pointer-events: auto;
+  touch-action: none;
+  cursor: ew-resize;
+}
+.timeline-knob::after {
+  content: "";
+  position: absolute;
+  left: 8px;
+  bottom: 0;
+  width: 16px;
+  height: 16px;
+  border-radius: 50% 50% 50% 4px;
+  rotate: -45deg;
+  background: var(--text);
+  box-shadow: 0 0 0 2px var(--ground);
+}
+.timeline-lane.track-main .timeline-block:only-child { padding-inline: 24px; }
+.timeline-trim {
+  position: absolute;
+  top: 30px;
+  z-index: 1;
+  width: 22px;
+  height: 46px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: var(--text);
+  touch-action: none;
+  cursor: ew-resize;
+}
+.timeline-trim::after {
+  content: "";
+  position: absolute;
+  inset: 14px 8px;
+  border-inline: 2px solid var(--ground);
+}
+.timeline-trim.is-end { translate: -100% 0; }
+.timeline-trim[hidden] { display: none; }
+.timeline-shade {
+  position: absolute;
+  top: 30px;
+  height: 46px;
+  background: var(--ground);
+  opacity: 0.75;
   pointer-events: none;
 }
 .timeline-footer p { flex: 1 1 200px; margin: 0; color: var(--muted); font-size: 12px; }

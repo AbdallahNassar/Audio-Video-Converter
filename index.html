@@ -70,7 +70,7 @@
             <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2.5" width="6" height="12" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21.5M8.5 21.5h7"/></svg>
             <span class="row-text">
               <span class="row-label" data-i18n="audioLabel">التسجيل</span>
-              <span class="row-value" id="audioValue" data-i18n="audioEmpty">اضغط واختار تسجيل أو أكتر</span>
+              <span class="row-value" id="audioValue" data-i18n="audioEmpty">اختار صوت، أو فيديو</span>
             </span>
             <span class="row-action" id="audioAction" data-i18n="pickAction">اختار</span>
           </button>
@@ -79,9 +79,10 @@
               <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
               <span data-i18n="pickFolder">اختار مجلد كامل</span>
             </button>
+            <a class="link audio-tool-btn" id="saveAudio" hidden data-i18n="saveAudioFile">حفظ ملف الصوت</a>
             <button type="button" class="link audio-tool-btn" id="clearAudios" hidden data-i18n="clearAll">مسح الكل</button>
           </div>
-          <input type="file" id="audioInput" accept="audio/*,.m4a,.mp3,.ogg,.opus,.amr,.wav,.aac,.wma,.flac,.webm" multiple hidden>
+          <input type="file" id="audioInput" accept="audio/*,video/*,.mp4,.mov,.m4a,.mp3,.ogg,.opus,.amr,.wav,.aac,.wma,.flac,.webm" multiple hidden>
           <input type="file" id="folderInput" webkitdirectory multiple hidden>
 
           <div class="batch-box" id="batchBox" hidden>
@@ -369,6 +370,8 @@
                 </div>
               </div>
 
+              <button type="button" class="tool-btn" id="capRestoreBtn" hidden></button>
+
               <div class="ai-grid">
                 <label class="field">
                   <span class="field-label" data-i18n="capProviderLabel">مزوّد الـ AI</span>
@@ -504,6 +507,7 @@
               </div>
               <p class="sample-notice" id="capSampleNotice" hidden data-i18n="capSampleBadge">مثال للتجربة — مش هيتصدر في الفيديو</p>
               <p class="empty-note" id="capEmptyNote" data-i18n="capEmptyNote">لسا مفيش كابشنز. اضغط «اعمل الكابشنز تلقائي بالـ AI» أو استورد ملف SRT أو أضف سطر يدوي.</p>
+              <p class="note" id="capSaved" hidden data-i18n="capSaved">الترجمة والقص بيتحفظوا لوحدهم على الجهاز ده ✓</p>
               <ul class="cue-list" id="cueList"></ul>
               <div class="cap-danger-zone flat-divider" id="capDangerZone">
                 <button type="button" class="tool-btn is-danger cap-clear-btn" id="clearCaptionsBtn" data-i18n="capClearAllBtn">مسح كل الكابشنز</button>
@@ -525,7 +529,7 @@
                 <span class="studio-title" data-i18n="bgSectionTitle">صوت خلفي على الفيديو</span>
                 <span class="studio-pill" id="bgAudioPill" data-i18n="capOff">مقفول</span>
               </span>
-              <span class="studio-sub" data-i18n="bgSectionSub">ارفع ملف صوت، تحكم في علوّه، وكرّره يكفي الفيديو</span>
+              <span class="studio-sub" data-i18n="bgSectionSub">ارفع صوت أو فيديو، تحكم في علوّه، وكرّره يكفي الفيديو</span>
             </span>
             <svg class="i studio-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
           </summary>
@@ -534,15 +538,16 @@
               <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18V6l11-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="16" r="2.5"/></svg>
               <span class="row-text">
                 <span class="row-label" data-i18n="bgPickLabel">ملف الصوت الخلفي</span>
-                <span class="row-value" id="bgAudioValue" data-i18n="bgPickEmpty">اضغط واختار ملف صوت للخلفية (اختياري)</span>
+                <span class="row-value" id="bgAudioValue" data-i18n="bgPickEmpty">اضغط واختار صوت أو فيديو للخلفية (اختياري)</span>
               </span>
               <span class="row-buttons">
                 <button type="button" class="link" id="pickBgAudio" data-i18n="pickAction">اختار</button>
                 <button type="button" class="link" id="clearBgAudio" hidden data-i18n="clearImage">شيلها</button>
               </span>
             </div>
-            <input type="file" id="bgAudioInput" accept="audio/*,.mp3,.m4a,.wav,.ogg,.opus,.aac,.flac,.webm" hidden>
+            <input type="file" id="bgAudioInput" accept="audio/*,video/*,.mp4,.mov,.mp3,.m4a,.wav,.ogg,.opus,.aac,.flac,.webm" hidden>
 
+            <a class="link audio-tool-btn" id="saveBgAudio" hidden data-i18n="saveAudioFile">حفظ ملف الصوت</a>
             <p class="status-line" id="bgLoopNote" hidden></p>
 
             <div id="bgControls" class="stack flat-divider" hidden>
@@ -597,10 +602,11 @@
     <p class="work-sub" id="batchStatus" hidden></p>
     <div class="lattice" id="lattice" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="التقدم"></div>
     <p class="percent"><span id="percent">٠</span>٪</p>
+    <p class="note work-eta" id="workEta" aria-live="off"></p>
     <ol class="steps" id="steps"></ol>
     <ul class="queue" id="batchQueue" hidden></ul>
     <div id="workResults" class="results" hidden></div>
-    <p class="note" data-i18n="workingNote">سيب الصفحة مفتوحة لحد ما يخلص. الملف مش بيترفع في أي حتة، كله على الجهاز ده.</p>
+    <p class="note" data-i18n="workingNote">سيب الصفحة قدامك لحد ما يخلص، لو خرجت منها الموبايل بيوقف الشغل. الملف مش بيترفع في أي حتة، كله على الجهاز ده.</p>
     <button type="button" class="btn btn-quiet" id="cancelBtn" data-i18n="cancel">إلغاء</button>
   </section>
 
@@ -609,6 +615,7 @@
     <h2 class="view-title" id="doneTitle" data-i18n="doneTitleSingle">الفيديو جاهز</h2>
     <button type="button" class="btn btn-primary" id="saveAllBtn" hidden data-i18n="saveAll">حفظ كل الفيديوهات</button>
     <div id="results" class="results"></div>
+    <p class="note" id="doneStats" hidden></p>
     <p class="note" data-i18n="doneNote">بعد الحفظ، الفيديوهات هتلاقيها في «التنزيلات». تقدر ترفعها على تيك توك أو يوتيوب أو إنستجرام.</p>
     <button type="button" class="btn btn-quiet" id="newBtn" data-i18n="newVideo">فيديو جديد</button>
   </section>

@@ -1,4 +1,5 @@
 import { bindTimelineView } from "./timeline-view.js";
+import { findSaved, readSaved, writeSaved, packLog, unpackLog } from "./autosave.js";
 import { DEFAULT_FRAMING, mediaRect } from "./framing.js";
 import { drawFrame, ensureFonts, renderJpeg, resolveTitlePos } from "./frame.js";
 import { t, getLang, setLang, fmtNum, applyTranslations } from "./i18n.js";
@@ -28,6 +29,8 @@ import {
   splitAtEditTime,
   trimStartAtEditTime,
   trimEndAtEditTime,
+  trimEdge,
+  reserveSegmentIds,
   deleteSegment,
   moveSegment,
   moveCuesWithSegments,
@@ -278,6 +281,111 @@ function handleModeFileChange(mode, nextSig, { isBatch = false } = {}) {
     renderCueList();
   }
 }
+
+/* ---------- automatic saving of captions and cuts ---------- */
+// The media each mode has already been checked against the saved copies.
+const autosaveArmed = { audio: null, video: null };
+let autosaveTimer = 0;
+let lastSavedJson = "";
+
+function autosaveId() {
+  const mode = state.sourceMode;
+  const file = mode === "video"
+    ? state.videoPlayableFile && state.videoFile
+    : state.audios.length === 1 && state.audios[0].file;
+  const duration = state.timeline?.sourceDuration;
+  if (!file || !duration) return null;
+  return { mode, size: file.size, duration: +duration.toFixed(2) };
+}
+
+const realCues = () => state.cues.filter((cue) => !cue.sample);
+
+function autosave() {
+  clearTimeout(autosaveTimer);
+  autosaveTimer = 0;
+  const id = autosaveId();
+  if (id) {
+    const key = `${id.size}|${id.duration}`;
+    if (autosaveArmed[id.mode] !== key) {
+      autosaveArmed[id.mode] = key;
+      lastSavedJson = "";
+      if (restoreSaved(findSaved(id))) return;
+    }
+    const tl = state.timeline;
+    const cues = realCues();
+    const data = cues.length || hasEdits(tl) ? {
+      name: (id.mode === "video" ? state.videoFile : state.audios[0].file).name,
+      enabled: state.captionsEnabled,
+      cues,
+      segments: tl.segments,
+      history: tl.history,
+      transition: tl.transition,
+      capLog: packLog(state.capLog),
+    } : null;
+    const json = JSON.stringify([id, data]);
+    if (json !== lastSavedJson && writeSaved(id, data)) lastSavedJson = json;
+  }
+  syncSavedUi(Boolean(id));
+}
+
+function queueAutosave() {
+  if (!autosaveTimer) autosaveTimer = setTimeout(autosave, 300);
+}
+
+function restoreSaved(entry) {
+  if (!entry) return false;
+  // Never replace different captions that are already on screen.
+  const cues = realCues();
+  if (cues.length && JSON.stringify(cues) !== JSON.stringify(entry.cues)) return false;
+  const tl = state.timeline;
+  const fits = entry.segments?.length && entry.segments.every((s) => s.srcEnd <= tl.sourceDuration + 0.2);
+  if (fits) {
+    reserveSegmentIds([entry.segments, ...entry.history].flat());
+    tl.segments = entry.segments;
+    tl.history = entry.history;
+    state.capLog = unpackLog(entry.capLog);
+  }
+  tl.transition = entry.transition;
+  if (entry.cues.length) applySavedCues(entry);
+  refreshAfterRestore();
+  return true;
+}
+
+function applySavedCues(entry) {
+  state.cues = entry.cues;
+  state.captionsEnabled = entry.enabled;
+}
+
+function refreshAfterRestore() {
+  renderCueList();
+  renderCaptionPill();
+  renderTimelineUi();
+  renderBgAudioState();
+  renderPreview();
+  hint(t("capRestored"));
+}
+
+function syncSavedUi(active) {
+  const hasCues = realCues().length > 0;
+  $("capSaved").hidden = !active || !hasCues;
+  const last = hasCues ? null : readSaved().find((e) => e.cues.length);
+  $("capRestoreBtn").hidden = !last;
+  if (last) $("capRestoreBtn").textContent = `${t("capRestoreLast")} (${fmtNum(last.cues.length)})`;
+}
+
+$("capRestoreBtn").addEventListener("click", () => {
+  const last = readSaved().find((e) => e.cues.length);
+  if (!last) return;
+  applySavedCues({ cues: last.cues, enabled: true });
+  state.capLog = neutralizeCaptionLog(state.capLog);
+  refreshAfterRestore();
+});
+
+for (const type of ["input", "change", "click"]) document.addEventListener(type, queueAutosave);
+window.addEventListener("pagehide", autosave);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") autosave();
+});
 
 const shownPos = { landscape: null, portrait: null };
 const shownCapPos = { landscape: null, portrait: null, video: null };
@@ -648,6 +756,7 @@ function drawVideoPreviewCanvas(capPosOverride = null) {
 
 let previewQueued = false;
 function renderPreview() {
+  queueAutosave();
   if (previewQueued) return;
   previewQueued = true;
   requestAnimationFrame(async () => {
@@ -788,6 +897,25 @@ function previewDuration() {
   return activeMediaDuration() || (isCaptionsActive() ? state.cues.reduce((end, cue) => Math.max(end, cue.end), 0) : 0);
 }
 
+// Dragging asks for many seeks; Safari shows no picture if each one interrupts the last,
+// so only the newest is kept while one is in flight.
+const queuedSeeks = new WeakMap();
+function setMediaTime(media, time) {
+  if (!media.seeking) {
+    queuedSeeks.delete(media);
+    media.currentTime = time;
+    return;
+  }
+  if (!queuedSeeks.has(media)) {
+    media.addEventListener("seeked", () => {
+      const next = queuedSeeks.get(media);
+      queuedSeeks.delete(media);
+      if (next !== undefined) setMediaTime(media, next);
+    }, { once: true });
+  }
+  queuedSeeks.set(media, time);
+}
+
 function seekMediaToEditedTime(editTime) {
   if (state.playing) pausePreview();
   const dur = previewDuration();
@@ -795,7 +923,7 @@ function seekMediaToEditedTime(editTime) {
   const mapped = state.timeline ? mapEditedToSource(state.timeline, state.playTime) : { srcTime: state.playTime };
   const media = previewMainElement();
   if (media?.readyState >= 1 && Math.abs(media.currentTime - mapped.srcTime) > 0.005) {
-    media.currentTime = mapped.srcTime;
+    setMediaTime(media, mapped.srcTime);
   }
   syncScrubberDisplay(dur);
   renderPreview();
@@ -808,6 +936,7 @@ function startPreviewPlayback() {
   if (state.playTime >= duration - 0.02) state.playTime = 0;
 
   const main = previewMainElement();
+  if (main) queuedSeeks.delete(main);
   const clips = state.timeline ? getSegmentRanges(state.timeline) : [];
   const mapped = clips.length ? mapEditedToSource(state.timeline, state.playTime) : null;
   let clipIndex = mapped?.segIndex ?? -1;
@@ -1101,6 +1230,8 @@ async function setVideoFile(file) {
     return;
   }
   pausePreview();
+  autosave();
+  autosaveArmed.video = null;
   handleModeFileChange("video", fileSig(file));
   state.videoFile = file;
   state.videoDuration = 0;
@@ -1255,6 +1386,7 @@ $("folderInput").addEventListener("change", async () => {
 });
 $("clearAudios").addEventListener("click", () => {
   pausePreview();
+  extracting.audio = null;
   state.audios = [];
   state.audio = null;
   state.audioDuration = 0;
@@ -1268,8 +1400,71 @@ $("clearAudios").addEventListener("click", () => {
   renderBgAudioState();
 });
 
+// A video may stand in for a recording: its sound is taken out into an M4A first.
+const fromVideo = new WeakSet();
+const extracting = { audio: null, bg: null };
+
+function isPickedVideo(file) {
+  if (!file?.name || file.name.startsWith(".") || file.type.startsWith("audio/")) return false;
+  return file.type.startsWith("video/") || /\.(mp4|mov|m4v|mkv|avi)$/i.test(file.name);
+}
+
+/** Returns the files with every video replaced by its sound, or null when that failed or was superseded. */
+async function withExtractedAudio(slot, files, valueId) {
+  const run = {};
+  extracting[slot] = run;
+  if (!files.some(isPickedVideo)) {
+    extracting[slot] = null;
+    return files;
+  }
+  const out = [];
+  const show = (ratio) => {
+    if (extracting[slot] === run) $(valueId).textContent = `${t("extracting")} ${fmtNum(Math.round(ratio * 100))}٪`;
+  };
+  try {
+    const mod = await getEngine();
+    show(0);
+    for (const file of files) {
+      if (!isPickedVideo(file)) { out.push(file); continue; }
+      const bytes = await mod.extractAudio(file, show);
+      if (extracting[slot] !== run) return null;
+      const audio = new File([bytes], `${file.name.replace(/\.[^.]+$/, "")}.m4a`,
+        { type: "audio/mp4", lastModified: file.lastModified });
+      fromVideo.add(audio);
+      out.push(audio);
+    }
+    extracting[slot] = null;
+    hint("");
+    return out;
+  } catch (error) {
+    if (extracting[slot] !== run) return null;
+    console.error(error);
+    extracting[slot] = null;
+    if (slot === "audio") renderAudioState();
+    else renderBgAudioState();
+    hint(t(error.kind === "no-audio-track" ? "videoNoAudio" : "extractFailed"));
+    return null;
+  }
+}
+
+/** Offer the extracted sound as a file of its own. */
+function setSaveLink(id, file) {
+  const link = $(id);
+  const wanted = file && fromVideo.has(file) ? file : null;
+  if (link.savedFile === wanted) return;
+  if (link.hasAttribute("href")) URL.revokeObjectURL(link.href);
+  link.savedFile = wanted;
+  link.hidden = !wanted;
+  if (wanted) {
+    link.href = URL.createObjectURL(wanted);
+    link.download = wanted.name;
+  } else {
+    link.removeAttribute("href");
+  }
+}
+
 async function setAudios(files, { fromFolder = false } = {}) {
-  const valid = files.filter(isAudioFile);
+  let valid = files.filter((file) => isAudioFile(file) || isPickedVideo(file));
   if (!valid.length) {
     hint(fromFolder
       ? (getLang() === "en" ? "No audio files found in that folder." : "المجلد ده مافيهوش ملفات صوت.")
@@ -1277,6 +1472,10 @@ async function setAudios(files, { fromFolder = false } = {}) {
     return;
   }
   pausePreview();
+  valid = await withExtractedAudio("audio", valid, "audioValue");
+  if (!valid) return;
+  autosave();
+  autosaveArmed.audio = null;
   const ordered = valid.length > 1 ? sortFilesNaturally(valid) : valid;
   if (ordered.length === 1) {
     handleModeFileChange("audio", fileSig(ordered[0]));
@@ -1323,6 +1522,7 @@ async function renderAudioState() {
   $("pickAudio").classList.remove("is-missing");
   $("audioAction").textContent = count > 0 ? t("changeAction") : t("pickAction");
   $("clearAudios").hidden = count <= 1;
+  setSaveLink("saveAudio", count === 1 ? state.audios[0].file : null);
   syncBatchCaptionsUi();
 
   if (count === 0) {
@@ -1344,7 +1544,7 @@ async function renderAudioState() {
     updateMakeButtonLabel();
     if (!$("title").value) {
       const base = titleFromFile(file);
-      if (base && base !== "فيديو" && base !== "درس" && !/^(rec|record|audio|voice|ptt|aud)[\s\d-]*/i.test(base) && !/^\d[\d\s]*$/.test(base)) {
+      if (base && !fromVideo.has(file) && base !== "فيديو" && base !== "درس" && !/^(rec|record|audio|voice|ptt|aud)[\s\d-]*/i.test(base) && !/^\d[\d\s]*$/.test(base)) {
         $("title").value = base;
       }
     }
@@ -1616,7 +1816,24 @@ const timelineView = bindTimelineView({
   seek: seekMediaToEditedTime,
   select: (item) => { selectedClip = item.id; renderTrackEditor(); },
   move: moveTimelineItem,
+  trim: trimTimelineEdge,
 });
+
+function trimTimelineEdge(edge, time) {
+  if (!state.timeline) return;
+  pausePreview();
+  const res = trimEdge(state.timeline, edge, time);
+  if (res.ok) {
+    const cut = applyCutToCues(state.cues, res.cutStart, res.cutEnd, ensureWordTimings);
+    state.cues = cut.cues;
+    state.capLog = pushCaptionLog(state.capLog, cut.entry);
+    renderCueList();
+    renderCaptionPill();
+    renderTimelineUi();
+    renderBgAudioState();
+  }
+  seekMediaToEditedTime(edge === "start" ? 0 : editedDuration(state.timeline) - 0.05);
+}
 
 function syncTimelinePlayhead() {
   timelineView.updateTime(state.playTime, state.playing);
@@ -1649,6 +1866,7 @@ function renderTrackEditor() {
     }));
   if (!ranges.some((r) => r.id === selectedClip)) selectedClip = null;
   timelineView.render({
+    canTrim: Boolean(tl && duration > 0.5 && (isVideo || state.audios.length === 1)),
     duration: main.length ? duration : 0,
     main, sound, captions, isVideo, selected: selectedClip, undo: canUndo(tl),
     actions: {
@@ -2529,13 +2747,16 @@ $("pickBgAudio").addEventListener("click", () => {
   $("bgAudioInput").click();
 });
 $("bgAudioInput").addEventListener("change", async () => {
-  const f = $("bgAudioInput").files && $("bgAudioInput").files[0];
+  let f = $("bgAudioInput").files && $("bgAudioInput").files[0];
   if (!f) return;
-  if (!isAudioFile(f)) {
+  if (!isAudioFile(f) && !isPickedVideo(f)) {
     hint(getLang() === "en" ? "Choose a valid audio file for background sound." : "اختار ملف صوت سليم للخلفية.");
     return;
   }
   pausePreview();
+  const picked = await withExtractedAudio("bg", [f], "bgAudioValue");
+  if (!picked) return;
+  [f] = picked;
   if (previewBgUrl) URL.revokeObjectURL(previewBgUrl);
   state.bgAudioFile = f;
   state.bgAudioDuration = 0;
@@ -2554,6 +2775,7 @@ $("bgAudioInput").addEventListener("change", async () => {
 
 $("clearBgAudio").addEventListener("click", () => {
   pausePreview();
+  extracting.bg = null;
   state.bgAudioFile = null;
   state.bgAudioDuration = 0;
   state.bgStart = 0;
@@ -2569,6 +2791,7 @@ function backgroundStart(duration = activeMediaDuration()) {
 }
 
 function renderBgAudioState() {
+  setSaveLink("saveBgAudio", state.bgAudioFile);
   const mainDur = activeMediaDuration();
   renderTrackEditor();
   const f = state.bgAudioFile;
@@ -2677,9 +2900,11 @@ function buildSteps(shapes, firstTime) {
   const steps = [];
   if (firstTime) steps.push({ id: "download", label: stageLabel("download"), weight: 3 });
   steps.push({ id: "read", label: stageLabel("read"), weight: 0.3 });
-  steps.push({ id: "audio", label: stageLabel("audio"), weight: 4 });
+  // For an uploaded video the frames are nearly all of the work.
+  const video = state.sourceMode === "video";
+  steps.push({ id: "audio", label: stageLabel("audio"), weight: video ? 1 : 4 });
   for (const s of shapes) {
-    steps.push({ id: `frame-${s}`, label: stageLabel(`frame-${s}`), weight: 3.5 });
+    steps.push({ id: `frame-${s}`, label: stageLabel(`frame-${s}`), weight: video ? 12 : 3.5 });
     steps.push({ id: `mux-${s}`, label: stageLabel(`mux-${s}`), weight: 0.7 });
   }
   const total = steps.reduce((a, s) => a + s.weight, 0);
@@ -2711,7 +2936,17 @@ function buildSteps(shapes, firstTime) {
     setProgress(acc / total);
   };
   const started = performance.now();
+  let frameStart = null;
+  $("workEta").textContent = "";
   return (id, r) => {
+    if (id.startsWith("frame-")) {
+      if (!frameStart || frameStart.id !== id) frameStart = { id, at: performance.now(), r };
+      const spent = (performance.now() - frameStart.at) / 1000;
+      if (r < 1 && spent > 2 && r > frameStart.r + 0.02) {
+        const left = (spent * (1 - r)) / (r - frameStart.r);
+        $("workEta").textContent = `${t("etaLeft")} ${fmtDuration(Math.ceil(left))}`;
+      } else if (r >= 1) $("workEta").textContent = "";
+    }
     lastStep = `${id} ${Math.round(r * 100)}% after ${Math.round((performance.now() - started) / 1000)}s`;
     done.set(id, Math.max(done.get(id) ?? 0, r));
     current = id;
@@ -2773,6 +3008,11 @@ $("makeBtn").addEventListener("click", make);
 async function make() {
   if (running) return;
   pausePreview();
+
+  if (extracting.audio || extracting.bg) {
+    hint(t("extracting"));
+    return;
+  }
 
   if (state.sourceMode === "video") {
     if (!state.videoFile) {
@@ -2912,8 +3152,12 @@ async function runVideoProject(my) {
   });
   if (my !== job) return;
 
+  // FFmpeg's memory never shrinks; phones need it back for the video codecs.
+  if (!$("aiGenerateBtn").disabled) mod.cancel();
+
   const ac = new AbortController();
   activeAborts.add(ac);
+  let timing = null;
   try {
     const { renderEditedVideo } = await getStudioEngine();
     const blob = await renderEditedVideo({
@@ -2927,12 +3171,18 @@ async function runVideoProject(my) {
       stageKey: `frame-${shape}`,
       muxKey: `mux-${shape}`,
       onStage: (id, r) => { if (my === job) step(id, r); },
+      onTiming: (v) => { timing = v; },
       signal: ac.signal,
     });
     if (my !== job) return;
     finishSingleResult(shape, blob, outTitle);
+    if (timing) {
+      $("doneStats").textContent = `${t("madeIn")} ${fmtDuration(timing.seconds)} · ${fmtNum(Math.round(timing.frames / timing.seconds))} ${t("framesPerSec")}`;
+      $("doneStats").hidden = false;
+    }
   } finally {
     activeAborts.delete(ac);
+    warmEngine({ onlyIfCached: true });
   }
 }
 
@@ -3540,7 +3790,8 @@ function showError(err) {
   // Shown so a screenshot of this screen says where it broke.
   const source = state.sourceMode === "video" && state.videoFile
     ? `${state.videoWidth}x${state.videoHeight} ${Math.round(state.videoDuration)}s ${fmtSize(state.videoFile.size)}` : "";
-  const detail = [lastStep, err?.kind, String(err?.message || err).slice(0, 200), source];
+  const reached = err?.framesDone ? `frame ${err.framesDone}` : "";
+  const detail = [lastStep, reached, err?.kind, String(err?.message || err).slice(0, 200), source];
   $("errorDetail").textContent = detail.filter(Boolean).join(" · ");
   show("errorView");
 }
@@ -3553,6 +3804,8 @@ function clearResults() {
   }
   $("workResults").hidden = true;
   $("batchQueue").textContent = "";
+  $("workEta").textContent = "";
+  $("doneStats").hidden = true;
   for (const r of state.results) URL.revokeObjectURL(r.url);
   state.results = [];
 }
@@ -3613,6 +3866,8 @@ function showResultCards(cards, shapes) {
 }
 
 $("newBtn").addEventListener("click", () => {
+  autosave();
+  autosaveArmed.audio = autosaveArmed.video = null;
   clearResults();
   pausePreview();
   state.audios = [];
