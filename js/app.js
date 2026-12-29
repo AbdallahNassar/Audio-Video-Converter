@@ -1,25 +1,48 @@
 import { drawFrame, ensureFonts, renderJpeg } from "./frame.js";
+import { t, getLang, setLang, fmtNum, applyTranslations } from "./i18n.js";
+import {
+  CAPTION_STYLES,
+  HIGHLIGHT_SWATCHES,
+  POSITION_PRESETS,
+  SAMPLE_CUES,
+  ensureCaptionFonts,
+  ensureWordTimings,
+  drawCaptionOverlay,
+  parseCaptionInput,
+  mergeEnglishSrt,
+  toSrt,
+  fmtTimecodeShort,
+  parseTimecode,
+  makeCueId,
+} from "./captions.js";
+import { generateAutoCaptions, getExternalAiPrompt } from "./ai-captions.js";
+import {
+  createTimeline,
+  editedDuration,
+  hasEdits,
+  getSegmentRanges,
+  mapEditedToSource,
+  splitAtEditTime,
+  trimStartAtEditTime,
+  trimEndAtEditTime,
+  deleteSegment,
+  undoTimeline,
+  resetTimeline,
+  canUndo,
+  remapCuesAfterCut,
+} from "./timeline.js";
 
-// Output sizes. Kept here (not imported from engine.js) so the first paint
-// does not pull in ffmpeg's loader before it is needed.
+// Output sizes. Kept here so first paint does not pull in ffmpeg's loader.
 const SIZES = {
   landscape: { w: 1920, h: 1080 },
   portrait: { w: 1080, h: 1920 },
 };
 
 const AUDIO_EXT = /\.(m4a|mp3|ogg|opus|amr|wav|aac|wma|flac|webm|mp4|mpeg|mpga|oga|3gp)$/i;
+const VIDEO_EXT = /\.(mp4|mov|m4v|webm|mkv|avi|3gp)$/i;
 const M4A_EXT = /\.(m4a|mp4)$/i;
-const STAGE_LABELS = {
-  read: "قراءة التسجيل",
-  audio: "تجهيز الصوت",
-  "frame-landscape": "رسم العرضي",
-  "frame-portrait": "رسم الطولي",
-  "mux-landscape": "تركيب العرضي",
-  "mux-portrait": "تركيب الطولي",
-};
 
 const $ = (id) => document.getElementById(id);
-const AR = new Intl.NumberFormat("ar-EG");
 
 /* ---------- saved choices ---------- */
 const prefs = {
@@ -65,24 +88,9 @@ const idb = {
 };
 
 /* ---------- state ---------- */
-// A bad value in storage must never break the form.
-const oneOf = (v, allowed, d) => (allowed.includes(v) ? v : d);
-const state = {
-  audios: [],           // [{ file: File, title: string }]
-  audio: null,          // File (first selected file, kept in sync with audios[0])
-  audioDuration: 0,
-  imageBlob: null,      // Blob (the whole picture; the crop is applied when drawing)
-  image: null,          // ImageBitmap | HTMLImageElement
-  crop: null,           // {x, y, w, h} fractions of the image, or null for all of it
-  textMode: oneOf(prefs.get("textMode", "both"), ["both", "title", "none"], "both"),
-  shape: oneOf(prefs.get("shape", "landscape"), ["landscape", "portrait", "both"], "landscape"),
-  pos: readPos(),       // text block center per shape, fractions; null = default spot
-  results: [],          // [{ url, fileName }]
-};
-// Where the text actually landed in the last preview (after clamping).
-const shownPos = { landscape: null, portrait: null };
-
 const POS_KEY = "posV2";
+const CAP_POS_KEY = "capPosV1";
+
 function readPos() {
   const ok = (p) => (p && Number.isFinite(p.x) && Number.isFinite(p.y) ? { x: p.x, y: p.y } : null);
   try {
@@ -95,17 +103,126 @@ function readPos() {
 function savePos() {
   prefs.set(POS_KEY, JSON.stringify(state.pos));
 }
+function readCapPos() {
+  try {
+    const p = JSON.parse(prefs.get(CAP_POS_KEY, "null"));
+    if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) return { x: p.x, y: p.y };
+  } catch {}
+  return { ...POSITION_PRESETS.bottom };
+}
+function saveCapPos() {
+  prefs.set(CAP_POS_KEY, JSON.stringify(state.captionPos));
+}
 
-/* ---------- theme ---------- */
+const state = {
+  sourceMode: "audio",      // "audio" | "video"
+  audios: [],               // [{ file: File, title: string, shape: null|"landscape"|"portrait"|"both" }]
+  audio: null,
+  audioDuration: 0,
+  videoFile: null,
+  videoDuration: 0,
+  videoWidth: 1080,
+  videoHeight: 1920,
+  videoShape: "original",   // "original" | "portrait" | "landscape"
+
+  imageBlob: null,
+  image: null,
+  crop: null,
+  textMode: "both",
+  shape: "landscape",
+  pos: readPos(),
+  results: [],
+
+  // Non-destructive timeline (for single video or single audio)
+  timeline: null,
+
+  // Automated Captions
+  captionsEnabled: false,
+  cues: [],
+  captionStyle: prefs.get("capStyle", "cinematic"),
+  highlightColor: prefs.get("capHlColor", "#f5c55a"),
+  captionFont: prefs.get("capFont", "auto"),
+  captionLangMode: prefs.get("capLangMode", "both"),
+  captionSize: Number(prefs.get("capSize", "100")) || 100,
+  captionPos: readCapPos(),
+  moveTarget: "caption",    // "caption" | "title" when both captions & title text are active
+
+  // Background Audio
+  bgAudioFile: null,
+  bgAudioDuration: 0,
+  bgVolume: Number(prefs.get("bgVol", "20")) || 20,
+  origVolume: Number(prefs.get("origVol", "100")) || 100,
+  bgLoop: prefs.get("bgLoop", "loop") !== "once",
+  bgFadeOut: prefs.get("bgFade", "1") !== "0",
+
+  // Live preview playback state
+  playTime: 0,
+  playing: false,
+};
+
+const shownPos = { landscape: null, portrait: null };
+const shownCapPos = { landscape: null, portrait: null, video: null };
+
+/* ---------- hidden media elements for live preview ---------- */
+const previewVideoEl = document.createElement("video");
+previewVideoEl.playsInline = true;
+previewVideoEl.preload = "auto";
+previewVideoEl.crossOrigin = "anonymous";
+let previewVideoUrl = "";
+
+const previewAudioEl = document.createElement("audio");
+previewAudioEl.preload = "auto";
+let previewAudioUrl = "";
+
+const previewBgEl = document.createElement("audio");
+previewBgEl.preload = "auto";
+let previewBgUrl = "";
+
+// Web Audio graph for live volume boost (>100%) and clean mixing in preview
+let audioCtx = null;
+const gainNodes = new WeakMap();
+function ensureGain(el) {
+  try {
+    if (!audioCtx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      audioCtx = new AC();
+    }
+    if (!gainNodes.has(el)) {
+      const src = audioCtx.createMediaElementSource(el);
+      const gain = audioCtx.createGain();
+      src.connect(gain);
+      gain.connect(audioCtx.destination);
+      gainNodes.set(el, gain);
+    }
+    return gainNodes.get(el);
+  } catch {
+    return null;
+  }
+}
+
+function syncPreviewVolumes() {
+  const orig = state.origVolume / 100;
+  const bg = state.bgVolume / 100;
+  const mainEl = state.sourceMode === "video" ? previewVideoEl : previewAudioEl;
+  const mainGain = gainNodes.get(mainEl);
+  if (mainGain) mainGain.gain.value = orig;
+  else mainEl.volume = Math.min(1, Math.max(0, orig));
+
+  const bgGain = gainNodes.get(previewBgEl);
+  if (bgGain) bgGain.gain.value = bg;
+  else previewBgEl.volume = Math.min(1, Math.max(0, bg));
+}
+
+/* ---------- theme & language ---------- */
 function currentTheme() {
-  const t = document.documentElement.dataset.theme;
-  if (t) return t;
+  const tMode = document.documentElement.dataset.theme;
+  if (tMode) return tMode;
   return matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
 }
 function paintTheme() {
   const theme = currentTheme();
-  $("themeLabel").textContent = theme === "dark" ? "نهاري" : "ليلي";
-  // A manual choice wins over the system one in the browser bar too.
+  $("themeLabel").textContent = theme === "dark" ? t("themeLight") : t("themeDark");
   if (document.documentElement.dataset.theme) {
     for (const m of document.querySelectorAll('meta[name="theme-color"]')) {
       m.content = theme === "dark" ? "#1c1612" : "#145a3a";
@@ -122,24 +239,45 @@ $("themeToggle").addEventListener("click", () => {
 matchMedia("(prefers-color-scheme: light)").addEventListener?.("change", () => {
   if (!document.documentElement.dataset.theme) paintTheme();
 });
+
+$("langToggle").addEventListener("click", () => {
+  const next = getLang() === "ar" ? "en" : "ar";
+  setLang(next);
+  refreshDynamicText();
+});
+
 $("homeBtn").addEventListener("click", () => {
-  // Never interrupt an active encode on an accidental title tap; use Cancel for that.
   if (running) return;
+  pausePreview();
   show("formView");
 });
 
+function refreshDynamicText() {
+  applyTranslations();
+  paintTheme();
+  buildStyleCards();
+  renderAudioState();
+  renderVideoState();
+  renderBgAudioState();
+  renderTimelineUi();
+  renderCaptionPill();
+  renderCueList();
+  renderPreview();
+}
+
 /* ---------- helpers ---------- */
 function fmtDuration(sec) {
-  sec = Math.round(sec);
+  sec = Math.max(0, Math.round(sec));
   const h = Math.floor(sec / 3600);
   const m = Math.floor((sec % 3600) / 60);
   const s = sec % 60;
-  const two = (n) => AR.format(n).padStart(2, "٠");
-  return h ? `${AR.format(h)}:${two(m)}:${two(s)}` : `${AR.format(m)}:${two(s)}`;
+  const pad = getLang() === "ar" ? "٠" : "0";
+  const two = (n) => fmtNum(n).padStart(2, pad);
+  return h ? `${fmtNum(h)}:${two(m)}:${two(s)}` : `${fmtNum(m)}:${two(s)}`;
 }
 function fmtSize(bytes) {
   const mb = bytes / 1048576;
-  return `${AR.format(mb < 10 ? Math.round(mb * 10) / 10 : Math.round(mb))} ميجا`;
+  return `${fmtNum(mb < 10 ? Math.round(mb * 10) / 10 : Math.round(mb))} ${t("mb")}`;
 }
 function isAudioFile(file) {
   if (!file || !file.name) return false;
@@ -147,30 +285,36 @@ function isAudioFile(file) {
   if (file.type && file.type.startsWith("audio/")) return true;
   return AUDIO_EXT.test(file.name);
 }
+function isVideoFile(file) {
+  if (!file || !file.name) return false;
+  if (file.name.startsWith(".")) return false;
+  if (file.type && file.type.startsWith("video/")) return true;
+  return VIDEO_EXT.test(file.name);
+}
 function titleFromFile(file) {
-  return file.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ").trim() || "درس";
+  return file.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ").trim() || (getLang() === "en" ? "Video" : "فيديو");
 }
 function sortFilesNaturally(files) {
   return [...files].sort((a, b) => a.name.localeCompare(b.name, "ar", { numeric: true, sensitivity: "base" }));
 }
-function audioDuration(file) {
+function probeMediaDuration(file, tag = "audio") {
   return new Promise((res) => {
-    const a = document.createElement("audio");
+    const el = document.createElement(tag);
     const url = URL.createObjectURL(file);
     let timer = 0;
     const done = (v) => {
       if (!timer) return;
       clearTimeout(timer);
       timer = 0;
-      a.removeAttribute("src");
+      el.removeAttribute("src");
       URL.revokeObjectURL(url);
       res(v);
     };
-    timer = setTimeout(() => done(0), 5000);
-    a.preload = "metadata";
-    a.onloadedmetadata = () => done(Number.isFinite(a.duration) ? a.duration : 0);
-    a.onerror = () => done(0);
-    a.src = url;
+    timer = setTimeout(() => done(0), 6000);
+    el.preload = "metadata";
+    el.onloadedmetadata = () => done(Number.isFinite(el.duration) ? el.duration : 0);
+    el.onerror = () => done(0);
+    el.src = url;
   });
 }
 async function decodeImage(blob) {
@@ -188,7 +332,6 @@ async function decodeImage(blob) {
   }
 }
 const release = (img) => { if (img && typeof img.close === "function") img.close(); };
-// Keep stored images small: an old phone photo can be 12 MP (48 MB decoded).
 async function shrinkImage(blob) {
   const img = await decodeImage(blob);
   const max = 2000;
@@ -204,19 +347,63 @@ async function shrinkImage(blob) {
   return { blob: small, img: await decodeImage(small) };
 }
 function safeName(s) {
-  return (s || "درس").replace(/[\\/:*?"<>|\n\r\t]+/g, " ").trim().slice(0, 80) || "درس";
+  return (s || "video").replace(/[\\/:*?"<>|\n\r\t]+/g, " ").trim().slice(0, 80) || "video";
 }
 function errorMessage(err) {
   const kind = err && err.kind;
-  if (kind === "not-audio") return "الملف ده مش تسجيل صوت، أو التسجيل بايظ.";
-  if (kind === "download") return "محتاجين نت أول مرة بس عشان الأداة تتجهز.";
-  if (err && /memory|OOM|allocation/i.test(String(err.message || err))) {
-    return "الموبايل مش مكفّي الملف ده. اقفل التطبيقات التانية وجرّب.";
+  const msg = String((err && err.message) || err || "");
+  if (kind === "not-audio") return getLang() === "en" ? "This file is not a valid audio/video recording." : "الملف ده مش تسجيل صوت أو فيديو سليم.";
+  if (kind === "download") return getLang() === "en" ? "Internet is required once to load the video engine." : "محتاجين نت أول مرة بس عشان الأداة تتجهز.";
+  if (/webcodecs-unsupported|h264-unsupported/i.test(msg)) {
+    return getLang() === "en"
+      ? "Your browser does not support WebCodecs H.264 export for animated captions/video editing. Try Chrome, Edge, or Safari 16.4+."
+      : "المتصفح ده مش بيدعم WebCodecs لتصدير الفيديو بالكابشنز. جرّب Chrome أو Safari الحديث.";
   }
-  return "حصلت مشكلة وإحنا بنعمل الفيديو.";
+  if (/memory|OOM|allocation/i.test(msg)) {
+    return getLang() === "en" ? "Not enough device memory for this file. Close other apps and try again." : "الموبايل مش مكفّي الملف ده. اقفل التطبيقات التانية وجرّب.";
+  }
+  return getLang() === "en" ? "Something went wrong while creating the video." : "حصلت مشكلة وإحنا بنعمل الفيديو.";
 }
 
-/* ---------- preview ---------- */
+function stageLabel(id) {
+  const map = {
+    download: t("stageDownload"),
+    read: t("stageRead"),
+    audio: t("stageAudio"),
+    "frame-landscape": t("stageFrameLandscape"),
+    "frame-portrait": t("stageFramePortrait"),
+    "frame-original": t("stageFrameOriginal"),
+    "mux-landscape": t("stageMuxLandscape"),
+    "mux-portrait": t("stageMuxPortrait"),
+    "mux-original": t("stageMuxOriginal"),
+  };
+  return map[id] || id;
+}
+
+function currentCaptionOpts(posOverride = null, forceShowFirst = false) {
+  return {
+    styleId: state.captionStyle,
+    highlightColor: state.highlightColor,
+    fontOverride: state.captionFont,
+    langMode: state.captionLangMode,
+    sizeScale: state.captionSize / 100,
+    pos: posOverride || state.captionPos,
+    forceShowFirst,
+  };
+}
+
+function activeMediaDuration() {
+  if (state.timeline) return editedDuration(state.timeline);
+  if (state.sourceMode === "video") return state.videoDuration || 0;
+  if (state.audios.length === 1) return state.audioDuration || 0;
+  return 0;
+}
+
+function isCaptionsActive() {
+  return state.captionsEnabled && state.cues.length > 0;
+}
+
+/* ---------- preview rendering ---------- */
 const CANVAS = { landscape: "pvLandscape", portrait: "pvPortrait" };
 const visibleShapes = () => (state.shape === "both" ? ["landscape", "portrait"] : [state.shape]);
 const frameOptions = (title, name) => ({
@@ -228,7 +415,6 @@ const frameOptions = (title, name) => ({
   theme: currentTheme(),
 });
 
-// Match each preview canvas to its on-screen size so it is sharp but not oversized.
 function sizePreview(shape) {
   const c = $(CANVAS[shape]);
   const cssW = c.parentElement.clientWidth;
@@ -242,29 +428,164 @@ function sizePreview(shape) {
   return true;
 }
 
+function sizeVideoPreview() {
+  const c = $("pvVideo");
+  let w = state.videoWidth || 1080;
+  let h = state.videoHeight || 1920;
+  if (state.videoShape === "landscape") { w = 1920; h = 1080; }
+  else if (state.videoShape === "portrait") { w = 1080; h = 1920; }
+  const maxDim = 720;
+  const scale = Math.min(1, maxDim / Math.max(w, h));
+  const pw = Math.max(2, Math.round(w * scale));
+  const ph = Math.max(2, Math.round(h * scale));
+  if (c.width !== pw || c.height !== ph) {
+    c.width = pw;
+    c.height = ph;
+  }
+}
+
+function drawVideoPreviewCanvas(capPosOverride = null) {
+  const c = $("pvVideo");
+  sizeVideoPreview();
+  const ctx = c.getContext("2d");
+  const w = c.width;
+  const h = c.height;
+  ctx.fillStyle = "#0e0b09";
+  ctx.fillRect(0, 0, w, h);
+
+  if (state.videoFile && previewVideoEl.readyState >= 2) {
+    const vw = previewVideoEl.videoWidth || w;
+    const vh = previewVideoEl.videoHeight || h;
+    const va = vw / vh;
+    const fa = w / h;
+    let dw = w;
+    let dh = h;
+    if (va > fa) dw = h * va;
+    else dh = w / va;
+    ctx.drawImage(previewVideoEl, (w - dw) / 2, (h - dh) / 2, dw, dh);
+  } else {
+    // Calm placeholder before picking a video
+    ctx.fillStyle = "#191410";
+    ctx.fillRect(0, 0, w, h);
+    ctx.fillStyle = "rgba(212, 162, 89, 0.25)";
+    ctx.strokeStyle = "rgba(212, 162, 89, 0.4)";
+    ctx.lineWidth = 2;
+    ctx.strokeRect(16, 16, w - 32, h - 32);
+    ctx.fillStyle = "#b9a68e";
+    ctx.font = `700 ${Math.round(Math.min(w, h) * 0.055)}px "Poppins", "Almarai", sans-serif`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(t("videoEmpty"), w / 2, h / 2);
+  }
+
+  if (state.timeline) {
+    const mapped = mapEditedToSource(state.timeline, state.playTime);
+    if (mapped.fadeAlpha < 0.995) {
+      ctx.fillStyle = `rgba(0,0,0,${(1 - mapped.fadeAlpha).toFixed(3)})`;
+      ctx.fillRect(0, 0, w, h);
+    }
+  }
+
+  if (isCaptionsActive()) {
+    const forceFirst = !state.playing && (!state.videoFile || state.playTime === 0);
+    shownCapPos.video = drawCaptionOverlay(
+      ctx,
+      w,
+      h,
+      state.cues,
+      state.playTime,
+      currentCaptionOpts(capPosOverride, forceFirst),
+    );
+  } else {
+    shownCapPos.video = null;
+  }
+}
+
 let previewQueued = false;
 function renderPreview() {
   if (previewQueued) return;
   previewQueued = true;
   requestAnimationFrame(async () => {
-    await ensureFonts();
+    await Promise.all([ensureFonts(), ensureCaptionFonts()]);
     previewQueued = false;
-    $("preview").dataset.shape = state.shape;
-    const textOn = state.textMode !== "none";
-    $("preview").classList.toggle("can-move", textOn);
-    $("moveBox").hidden = !textOn;
-    $("previewNote").textContent = textOn ? "اسحب الكلام على الصورة عشان تحركه" : "ده شكل الفيديو";
+
+    const isVid = state.sourceMode === "video";
+    const capOn = isCaptionsActive();
+    const titleTextOn = !isVid && state.textMode !== "none";
+    const canDrag = capOn || titleTextOn;
+
+    $("preview").dataset.shape = isVid ? "video" : state.shape;
+    $("preview").querySelector(".pv-video").hidden = !isVid;
+    $("preview").classList.toggle("can-move", canDrag);
+    $("moveBox").hidden = !canDrag;
+
+    // Show Caption vs Title switch only when both are visible simultaneously
+    const showTargetSwitch = capOn && titleTextOn;
+    $("moveTargetSeg").hidden = !showTargetSwitch;
+    if (!capOn) state.moveTarget = "title";
+    else if (!titleTextOn) state.moveTarget = "caption";
+    for (const b of document.querySelectorAll("#moveTargetSeg .chip-btn")) {
+      b.classList.toggle("is-on", b.dataset.moveTarget === state.moveTarget);
+    }
+
+    const movingCaption = capOn && state.moveTarget === "caption";
+    $("moveLabel").textContent = movingCaption ? t("moveCaptionLabel") : t("moveLabel");
+    $("previewNote").textContent = canDrag
+      ? (movingCaption ? t("previewDragCaption") : t("previewDragText"))
+      : t("previewIdle");
+
+    // Show transport bar whenever single media or sample captions are active
+    const dur = activeMediaDuration() || (capOn ? Math.max(...state.cues.map((c) => c.end), 0) : 0);
+    const showPlayer = (isVid && !!state.videoFile)
+      || (!isVid && state.audios.length === 1 && (dur > 0 || capOn || !!state.bgAudioFile))
+      || capOn;
+    $("playerBar").hidden = !showPlayer;
+    if (showPlayer) syncScrubberDisplay(dur);
+
+    if (isVid) {
+      const capOverride = drag && drag.target === "caption" ? drag.pos : null;
+      drawVideoPreviewCanvas(capOverride);
+      return;
+    }
+
     const sampleTitle = state.audios.length > 1
       ? state.audios[0].title
-      : ($("title").value || "عنوان الدرس هنا");
-    const o = frameOptions(sampleTitle, $("name").value || "اسم الشيخ");
-    // Only draw what is on screen; the background is cached, so typing redraws just the text.
+      : ($("title").value || (getLang() === "en" ? "Lesson Title Here" : "عنوان الدرس هنا"));
+    const o = frameOptions(sampleTitle, $("name").value || (getLang() === "en" ? "Speaker Name" : "اسم الشيخ"));
+
     for (const s of visibleShapes()) {
       sizePreview(s);
-      shownPos[s] = drawFrame($(CANVAS[s]), { ...o, pos: drag && drag.shape === s ? drag.pos : state.pos[s] });
+      const canvas = $(CANVAS[s]);
+      const titlePos = drag && drag.target === "title" && drag.shape === s ? drag.pos : state.pos[s];
+      shownPos[s] = drawFrame(canvas, { ...o, pos: titlePos });
+
+      if (state.timeline) {
+        const mapped = mapEditedToSource(state.timeline, state.playTime);
+        if (mapped.fadeAlpha < 0.995) {
+          const ctx = canvas.getContext("2d");
+          ctx.fillStyle = `rgba(0,0,0,${(1 - mapped.fadeAlpha).toFixed(3)})`;
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+        }
+      }
+
+      if (capOn) {
+        const capPos = drag && drag.target === "caption" ? drag.pos : null;
+        const forceFirst = !state.playing && state.playTime === 0 && !state.audios.length;
+        shownCapPos[s] = drawCaptionOverlay(
+          canvas.getContext("2d"),
+          canvas.width,
+          canvas.height,
+          state.cues,
+          state.playTime,
+          currentCaptionOpts(capPos, forceFirst),
+        );
+      } else {
+        shownCapPos[s] = null;
+      }
     }
   });
 }
+
 if ("ResizeObserver" in window) {
   const ro = new ResizeObserver(() => renderPreview());
   for (const s of Object.keys(CANVAS)) ro.observe($(CANVAS[s]).parentElement);
@@ -272,44 +593,214 @@ if ("ResizeObserver" in window) {
   addEventListener("resize", () => renderPreview());
 }
 
-/* ---------- moving the text on the picture ---------- */
-const DRAG_THRESHOLD = 8;
+/* ---------- live playback loop (with cuts, fades, captions, and background audio!) ---------- */
+let playRaf = 0;
+let lastPerf = 0;
+
+function syncScrubberDisplay(durOverride = null) {
+  const dur = durOverride !== null ? durOverride : (activeMediaDuration() || (isCaptionsActive() ? Math.max(...state.cues.map((c) => c.end), 0) : 0));
+  const scrub = $("playScrub");
+  scrub.max = String(Math.max(0.1, dur));
+  scrub.value = String(Math.min(state.playTime, dur));
+  $("timeReadout").textContent = `${fmtTimecodeShort(state.playTime)} / ${fmtTimecodeShort(dur)}`;
+
+  // Highlight active cue in editor list
+  if (isCaptionsActive()) {
+    const items = $("cueList").children;
+    for (let i = 0; i < state.cues.length; i++) {
+      const c = state.cues[i];
+      const active = state.playTime >= c.start && state.playTime <= c.end;
+      if (items[i]) items[i].classList.toggle("is-active", active);
+    }
+  }
+  // Highlight current segment in timeline track
+  if (state.timeline) {
+    const mapped = mapEditedToSource(state.timeline, state.playTime);
+    const pieces = $("segTrack").children;
+    for (let i = 0; i < pieces.length; i++) {
+      pieces[i].classList.toggle("is-current", i === mapped.segIndex);
+    }
+  }
+}
+
+function seekMediaToEditedTime(editTime) {
+  const dur = activeMediaDuration() || (isCaptionsActive() ? Math.max(...state.cues.map((c) => c.end), 0) : 0);
+  state.playTime = Math.max(0, Math.min(editTime, dur));
+  const mapped = state.timeline ? mapEditedToSource(state.timeline, state.playTime) : { srcTime: state.playTime };
+
+  if (state.sourceMode === "video" && state.videoFile && previewVideoEl.readyState >= 1) {
+    if (Math.abs(previewVideoEl.currentTime - mapped.srcTime) > 0.04) {
+      previewVideoEl.currentTime = mapped.srcTime;
+    }
+  } else if (state.sourceMode === "audio" && state.audios.length === 1 && previewAudioEl.readyState >= 1) {
+    if (Math.abs(previewAudioEl.currentTime - mapped.srcTime) > 0.05) {
+      previewAudioEl.currentTime = mapped.srcTime;
+    }
+  }
+  if (state.bgAudioFile && previewBgEl.readyState >= 1 && state.bgAudioDuration > 0) {
+    const bgT = state.bgLoop ? (state.playTime % state.bgAudioDuration) : Math.min(state.playTime, state.bgAudioDuration);
+    if (Math.abs(previewBgEl.currentTime - bgT) > 0.12) {
+      previewBgEl.currentTime = bgT;
+    }
+  }
+  syncScrubberDisplay(dur);
+  renderPreview();
+}
+
+function startPreviewPlayback() {
+  const dur = activeMediaDuration() || (isCaptionsActive() ? Math.max(...state.cues.map((c) => c.end), 0) : 0);
+  if (dur <= 0) return;
+  if (state.playTime >= dur - 0.08) state.playTime = 0;
+
+  state.playing = true;
+  $("playToggle").classList.add("is-playing");
+  $("playToggle").setAttribute("aria-label", t("pausePreview"));
+
+  const hasVideo = state.sourceMode === "video" && !!state.videoFile;
+  const hasSingleAudio = state.sourceMode === "audio" && state.audios.length === 1;
+  const mainEl = hasVideo ? previewVideoEl : (hasSingleAudio ? previewAudioEl : null);
+
+  if (mainEl) ensureGain(mainEl);
+  if (state.bgAudioFile) ensureGain(previewBgEl);
+  if (audioCtx && audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+  syncPreviewVolumes();
+
+  const mapped = state.timeline ? mapEditedToSource(state.timeline, state.playTime) : { srcTime: state.playTime };
+  if (mainEl && mainEl.readyState >= 1) {
+    mainEl.currentTime = mapped.srcTime;
+    mainEl.play().catch(() => {});
+  }
+  if (state.bgAudioFile && previewBgEl.readyState >= 1 && state.bgAudioDuration > 0) {
+    previewBgEl.loop = state.bgLoop;
+    const bgT = state.bgLoop ? (state.playTime % state.bgAudioDuration) : state.playTime;
+    if (state.bgLoop || bgT < state.bgAudioDuration) {
+      previewBgEl.currentTime = Math.min(bgT, Math.max(0, state.bgAudioDuration - 0.05));
+      previewBgEl.play().catch(() => {});
+    }
+  }
+
+  lastPerf = performance.now();
+  const tick = (now) => {
+    if (!state.playing) return;
+    const dt = Math.min(0.1, (now - lastPerf) / 1000);
+    lastPerf = now;
+    const totalDur = activeMediaDuration() || (isCaptionsActive() ? Math.max(...state.cues.map((c) => c.end), 0) : 0);
+    state.playTime += dt;
+
+    if (state.playTime >= totalDur) {
+      state.playTime = totalDur;
+      pausePreview();
+      syncScrubberDisplay(totalDur);
+      renderPreview();
+      return;
+    }
+
+    // Keep source element aligned to active timeline segment (jumps seamlessly across deleted middle sections!)
+    if (mainEl && state.timeline) {
+      const m = mapEditedToSource(state.timeline, state.playTime);
+      if (Math.abs(mainEl.currentTime - m.srcTime) > 0.22) {
+        mainEl.currentTime = m.srcTime;
+      }
+      if (mainEl.paused && mainEl.readyState >= 2) {
+        mainEl.play().catch(() => {});
+      }
+    }
+    if (state.bgAudioFile && !state.bgLoop && state.playTime >= state.bgAudioDuration && !previewBgEl.paused) {
+      previewBgEl.pause();
+    }
+
+    syncScrubberDisplay(totalDur);
+    renderPreview();
+    playRaf = requestAnimationFrame(tick);
+  };
+  playRaf = requestAnimationFrame(tick);
+}
+
+function pausePreview() {
+  state.playing = false;
+  if (playRaf) { cancelAnimationFrame(playRaf); playRaf = 0; }
+  $("playToggle").classList.remove("is-playing");
+  $("playToggle").setAttribute("aria-label", t("playPreview"));
+  if (!previewVideoEl.paused) previewVideoEl.pause();
+  if (!previewAudioEl.paused) previewAudioEl.pause();
+  if (!previewBgEl.paused) previewBgEl.pause();
+}
+
+$("playToggle").addEventListener("click", () => {
+  if (state.playing) pausePreview();
+  else startPreviewPlayback();
+});
+$("playScrub").addEventListener("input", () => {
+  const wasPlaying = state.playing;
+  if (wasPlaying) pausePreview();
+  seekMediaToEditedTime(Number($("playScrub").value) || 0);
+});
+previewVideoEl.addEventListener("seeked", () => {
+  if (!state.playing) renderPreview();
+});
+
+/* ---------- dragging & nudging text / captions on preview ---------- */
+const DRAG_THRESHOLD = 6;
 const CENTER_SNAP = 0.03;
 const snapCenterX = (x) => (Math.abs(x - 0.5) < CENTER_SNAP ? 0.5 : x);
 
 let drag = null;
-for (const shape of Object.keys(CANVAS)) {
-  const c = $(CANVAS[shape]);
+function bindDragCanvas(canvasId, shape) {
+  const c = $(canvasId);
   c.addEventListener("pointerdown", (e) => {
-    if (state.textMode === "none" || !shownPos[shape]) return;
+    const capOn = isCaptionsActive();
+    const titleOn = shape !== "video" && state.textMode !== "none";
+    const target = capOn && (shape === "video" || state.moveTarget === "caption")
+      ? "caption"
+      : (titleOn ? "title" : null);
+    if (!target) return;
+    const startPos = target === "caption"
+      ? (shownCapPos[shape] || state.captionPos)
+      : shownPos[shape];
+    if (!startPos) return;
     e.preventDefault();
     c.setPointerCapture(e.pointerId);
     const rect = c.getBoundingClientRect();
-    drag = { shape, id: e.pointerId, x: e.clientX, y: e.clientY, rect, from: shownPos[shape], pos: shownPos[shape] };
+    drag = { target, shape, id: e.pointerId, x: e.clientX, y: e.clientY, rect, from: { ...startPos }, pos: { ...startPos } };
   });
   c.addEventListener("pointermove", (e) => {
     if (!drag || drag.id !== e.pointerId) return;
     drag.pos = {
-      x: snapCenterX(drag.from.x + (e.clientX - drag.x) / drag.rect.width),
-      y: drag.from.y + (e.clientY - drag.y) / drag.rect.height,
+      x: Math.min(0.96, Math.max(0.04, snapCenterX(drag.from.x + (e.clientX - drag.x) / drag.rect.width))),
+      y: Math.min(0.95, Math.max(0.05, drag.from.y + (e.clientY - drag.y) / drag.rect.height)),
     };
     renderPreview();
   });
-  const end = async (e) => {
+  const end = (e) => {
     if (!drag || drag.id !== e.pointerId) return;
-    const s = drag.shape;
-    const moved = Math.abs(e.clientX - drag.x) + Math.abs(e.clientY - drag.y) > DRAG_THRESHOLD;
-    const finalPos = drag.pos;
+    const d = drag;
+    const moved = Math.abs(e.clientX - d.x) + Math.abs(e.clientY - d.y) > DRAG_THRESHOLD;
     drag = null;
     if (!moved) { renderPreview(); return; }
-    // Keep the clamped spot the user actually saw, snapping near-center drags to exact 0.5.
-    const landed = shownPos[s] || finalPos;
-    state.pos[s] = landed ? { x: snapCenterX(landed.x), y: landed.y } : null;
-    savePos();
+    if (d.target === "caption") {
+      const landed = shownCapPos[d.shape] || d.pos;
+      state.captionPos = { x: snapCenterX(landed.x), y: landed.y };
+      saveCapPos();
+      syncPosPresetChips();
+    } else {
+      const landed = shownPos[d.shape] || d.pos;
+      state.pos[d.shape] = landed ? { x: snapCenterX(landed.x), y: landed.y } : null;
+      savePos();
+    }
     renderPreview();
   };
   c.addEventListener("pointerup", end);
   c.addEventListener("pointercancel", end);
+}
+bindDragCanvas("pvLandscape", "landscape");
+bindDragCanvas("pvPortrait", "portrait");
+bindDragCanvas("pvVideo", "video");
+
+for (const b of document.querySelectorAll("#moveTargetSeg .chip-btn")) {
+  b.addEventListener("click", () => {
+    state.moveTarget = b.dataset.moveTarget;
+    renderPreview();
+  });
 }
 
 const STEP = 0.04;
@@ -317,39 +808,156 @@ for (const b of document.querySelectorAll(".move-btn")) {
   b.addEventListener("click", () => {
     const dx = Number(b.dataset.dx) * STEP;
     const dy = Number(b.dataset.dy) * STEP;
-    for (const s of visibleShapes()) {
-      const base = shownPos[s] || state.pos[s];
-      if (!base) continue;
-      state.pos[s] = { x: Math.min(1, Math.max(0, base.x + dx)), y: Math.min(1, Math.max(0, base.y + dy)) };
+    if (isCaptionsActive() && (state.sourceMode === "video" || state.moveTarget === "caption")) {
+      const base = state.captionPos || POSITION_PRESETS.bottom;
+      state.captionPos = { x: Math.min(0.95, Math.max(0.05, base.x + dx)), y: Math.min(0.95, Math.max(0.05, base.y + dy)) };
+      saveCapPos();
+      syncPosPresetChips();
+    } else {
+      for (const s of visibleShapes()) {
+        const base = shownPos[s] || state.pos[s];
+        if (!base) continue;
+        state.pos[s] = { x: Math.min(1, Math.max(0, base.x + dx)), y: Math.min(1, Math.max(0, base.y + dy)) };
+      }
+      savePos();
     }
-    savePos();
     renderPreview();
   });
 }
 $("resetPos").addEventListener("click", () => {
-  state.pos = { landscape: null, portrait: null };
-  savePos();
+  if (isCaptionsActive() && (state.sourceMode === "video" || state.moveTarget === "caption")) {
+    state.captionPos = { ...POSITION_PRESETS.bottom };
+    saveCapPos();
+    syncPosPresetChips();
+  } else {
+    state.pos = { landscape: null, portrait: null };
+    savePos();
+  }
   renderPreview();
 });
 
-/* ---------- form wiring ---------- */
+/* ---------- source mode switching ---------- */
+function syncSourceMode() {
+  const isVid = state.sourceMode === "video";
+  $("audioSourceBlock").hidden = isVid;
+  $("videoSourceBlock").hidden = !isVid;
+  $("imageAndTextBlock").hidden = isVid;
+  $("shapeChoiceAudio").hidden = isVid;
+  $("shapeChoiceVideo").hidden = !isVid;
+  for (const r of document.querySelectorAll('input[name="sourceMode"]')) {
+    r.checked = r.value === state.sourceMode;
+  }
+  updateMakeButtonLabel();
+  renderTimelineUi();
+  renderBgAudioState();
+  renderPreview();
+}
+
+document.querySelectorAll('input[name="sourceMode"]').forEach((r) =>
+  r.addEventListener("change", () => {
+    pausePreview();
+    state.sourceMode = r.value;
+    state.playTime = 0;
+    // Rebuild timeline for the newly active media if present
+    const d = state.sourceMode === "video" ? state.videoDuration : (state.audios.length === 1 ? state.audioDuration : 0);
+    state.timeline = d > 0 ? createTimeline(d) : null;
+    hint("");
+    syncSourceMode();
+  }));
+
+document.querySelectorAll('input[name="videoShape"]').forEach((r) =>
+  r.addEventListener("change", () => {
+    state.videoShape = r.value;
+    renderPreview();
+  }));
+
+/* ---------- video file picker ---------- */
+$("pickVideo").addEventListener("click", () => {
+  $("videoInput").value = "";
+  $("videoInput").click();
+});
+$("videoInput").addEventListener("change", async () => {
+  const f = $("videoInput").files && $("videoInput").files[0];
+  if (f) await setVideoFile(f);
+});
+
+async function setVideoFile(file) {
+  if (!isVideoFile(file)) {
+    hint(getLang() === "en" ? "Please choose an MP4, MOV, or WebM video file." : "اختار ملف فيديو MP4 أو MOV أو WebM.");
+    return;
+  }
+  pausePreview();
+  if (previewVideoUrl) URL.revokeObjectURL(previewVideoUrl);
+  state.videoFile = file;
+  state.videoDuration = 0;
+  state.playTime = 0;
+  previewVideoUrl = URL.createObjectURL(file);
+  previewVideoEl.src = previewVideoUrl;
+  previewVideoEl.load();
+  hint("");
+  renderVideoState();
+  warmEngine();
+
+  await new Promise((resolve) => {
+    const done = () => {
+      previewVideoEl.removeEventListener("loadeddata", done);
+      previewVideoEl.removeEventListener("error", done);
+      resolve();
+    };
+    previewVideoEl.addEventListener("loadeddata", done, { once: true });
+    previewVideoEl.addEventListener("error", done, { once: true });
+    setTimeout(done, 5000);
+  });
+
+  if (state.videoFile !== file) return;
+  state.videoDuration = Number.isFinite(previewVideoEl.duration) ? previewVideoEl.duration : 0;
+  state.videoWidth = previewVideoEl.videoWidth || 1080;
+  state.videoHeight = previewVideoEl.videoHeight || 1920;
+  state.timeline = state.videoDuration > 0 ? createTimeline(state.videoDuration) : null;
+  renderVideoState();
+  renderTimelineUi();
+  renderBgAudioState();
+  renderPreview();
+}
+
+function renderVideoState() {
+  const f = state.videoFile;
+  $("pickVideo").classList.toggle("is-set", !!f);
+  $("pickVideo").classList.remove("is-missing");
+  $("videoAction").textContent = f ? t("changeAction") : t("pickAction");
+  if (!f) {
+    $("videoValue").textContent = t("videoEmpty");
+  } else {
+    $("videoValue").textContent = state.videoDuration
+      ? `${f.name} · ${fmtDuration(state.videoDuration)}`
+      : f.name;
+  }
+  updateMakeButtonLabel();
+}
+
+/* ---------- form wiring (Audio + Image) ---------- */
+function syncTextFields() {
+  const showText = state.textMode !== "none";
+  $("titleField").hidden = !showText || state.audios.length > 1;
+  $("nameField").hidden = !showText;
+}
 function syncRadios() {
   for (const r of document.querySelectorAll('input[name="textMode"]')) r.checked = r.value === state.textMode;
   for (const r of document.querySelectorAll('input[name="shape"]')) r.checked = r.value === state.shape;
-  $("nameField").hidden = state.textMode !== "both";
+  for (const r of document.querySelectorAll('input[name="videoShape"]')) r.checked = r.value === state.videoShape;
+  syncTextFields();
 }
 document.querySelectorAll('input[name="textMode"]').forEach((r) =>
   r.addEventListener("change", () => {
     state.textMode = r.value;
-    prefs.set("textMode", r.value);
     syncRadios();
+    hint("");
     renderPreview();
   }));
 document.querySelectorAll('input[name="shape"]').forEach((r) =>
   r.addEventListener("change", () => {
     state.shape = r.value;
-    prefs.set("shape", r.value);
-    $("preview").dataset.shape = state.shape; // lay out first so the canvases get their size
+    $("preview").dataset.shape = state.shape;
     renderPreview();
   }));
 
@@ -374,25 +982,54 @@ $("folderInput").addEventListener("change", async () => {
   if (files.length) await setAudios(files, { fromFolder: true });
 });
 $("clearAudios").addEventListener("click", () => {
+  pausePreview();
   state.audios = [];
   state.audio = null;
   state.audioDuration = 0;
+  state.timeline = null;
+  if (previewAudioUrl) { URL.revokeObjectURL(previewAudioUrl); previewAudioUrl = ""; }
+  previewAudioEl.removeAttribute("src");
   renderAudioState();
+  renderTimelineUi();
+  renderBgAudioState();
 });
 
 async function setAudios(files, { fromFolder = false } = {}) {
   const valid = files.filter(isAudioFile);
   if (!valid.length) {
-    hint(fromFolder ? "المجلد ده مافيهوش ملفات صوت." : "اختار ملف صوت واحد أو أكتر.");
+    hint(fromFolder
+      ? (getLang() === "en" ? "No audio files found in that folder." : "المجلد ده مافيهوش ملفات صوت.")
+      : (getLang() === "en" ? "Choose one or more audio files." : "اختار ملف صوت واحد أو أكتر."));
     return;
   }
+  pausePreview();
   const ordered = valid.length > 1 ? sortFilesNaturally(valid) : valid;
   state.audios = ordered.map((file) => ({ file, title: titleFromFile(file), shape: null }));
   state.audio = state.audios[0].file;
   state.audioDuration = 0;
+  state.playTime = 0;
+  state.timeline = null;
   hint("");
+
+  if (previewAudioUrl) { URL.revokeObjectURL(previewAudioUrl); previewAudioUrl = ""; }
+  if (state.audios.length === 1) {
+    previewAudioUrl = URL.createObjectURL(state.audios[0].file);
+    previewAudioEl.src = previewAudioUrl;
+    previewAudioEl.load();
+  }
+
   await renderAudioState();
   warmEngine();
+}
+
+function updateMakeButtonLabel() {
+  if (state.sourceMode === "audio" && state.audios.length > 1) {
+    $("makeBtnLabel").textContent = getLang() === "en"
+      ? `Create ${fmtNum(state.audios.length)} Videos`
+      : `اعمل ${fmtNum(state.audios.length)} فيديوهات`;
+  } else {
+    $("makeBtnLabel").textContent = t("makeVideo");
+  }
 }
 
 async function renderAudioState() {
@@ -400,49 +1037,63 @@ async function renderAudioState() {
   state.audio = count ? state.audios[0].file : null;
   $("pickAudio").classList.toggle("is-set", count > 0);
   $("pickAudio").classList.remove("is-missing");
-  $("audioAction").textContent = count > 0 ? "تغيير" : "اختار";
+  $("audioAction").textContent = count > 0 ? t("changeAction") : t("pickAction");
   $("clearAudios").hidden = count <= 1;
 
   if (count === 0) {
-    $("audioValue").textContent = "اضغط واختار تسجيل أو أكتر";
+    $("audioValue").textContent = t("audioEmpty");
     $("batchBox").hidden = true;
     $("batchList").textContent = "";
-    $("titleField").hidden = false;
-    $("makeBtnLabel").textContent = "اعمل الفيديو";
+    syncTextFields();
+    updateMakeButtonLabel();
     renderPreview();
     return;
   }
 
   if (count === 1) {
     const file = state.audios[0].file;
-    $("audioValue").textContent = file.name;
+    $("audioValue").textContent = state.audioDuration ? `${file.name} · ${fmtDuration(state.audioDuration)}` : file.name;
     $("batchBox").hidden = true;
     $("batchList").textContent = "";
-    $("titleField").hidden = false;
-    $("makeBtnLabel").textContent = "اعمل الفيديو";
+    syncTextFields();
+    updateMakeButtonLabel();
     if (!$("title").value) {
       const base = titleFromFile(file);
-      if (base && base !== "درس" && !/^(rec|record|audio|voice|ptt|aud)[\s\d-]*/i.test(base) && !/^\d[\d\s]*$/.test(base)) {
+      if (base && base !== "فيديو" && base !== "درس" && !/^(rec|record|audio|voice|ptt|aud)[\s\d-]*/i.test(base) && !/^\d[\d\s]*$/.test(base)) {
         $("title").value = base;
       }
     }
     renderPreview();
-    const d = await audioDuration(file);
-    if (state.audios.length === 1 && state.audios[0].file === file && d) {
-      state.audioDuration = d;
-      $("audioValue").textContent = `${file.name} · ${fmtDuration(d)}`;
+    if (!state.audioDuration) {
+      const d = await probeMediaDuration(file, "audio");
+      if (state.audios.length === 1 && state.audios[0].file === file && d) {
+        state.audioDuration = d;
+        if (state.sourceMode === "audio") state.timeline = createTimeline(d);
+        $("audioValue").textContent = `${file.name} · ${fmtDuration(d)}`;
+        renderTimelineUi();
+        renderBgAudioState();
+        renderPreview();
+      }
     }
     return;
   }
 
   // Multi-file / folder batch mode
-  $("audioValue").textContent = `${AR.format(count)} تسجيلات جاهزة للتحويل`;
-  $("batchCount").textContent = `التسجيلات المختارة (${AR.format(count)})`;
+  $("audioValue").textContent = getLang() === "en"
+    ? `${fmtNum(count)} recordings ready`
+    : `${fmtNum(count)} تسجيلات جاهزة للتحويل`;
+  $("batchCount").textContent = getLang() === "en"
+    ? `Selected recordings (${fmtNum(count)})`
+    : `التسجيلات المختارة (${fmtNum(count)})`;
   $("batchBox").hidden = false;
-  $("titleField").hidden = true;
-  $("makeBtnLabel").textContent = `اعمل ${AR.format(count)} فيديوهات`;
+  syncTextFields();
+  updateMakeButtonLabel();
 
-  const SHAPE_NAMES = { landscape: "عرضي", portrait: "طولي", both: "الاتنين" };
+  const SHAPE_NAMES = {
+    landscape: t("shapeLandscape"),
+    portrait: t("shapePortrait"),
+    both: t("shapeBoth"),
+  };
   const PENCIL_SVG = '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>';
   const CHECK_SVG = '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 13l4 4L19 7"/></svg>';
   const SHAPE_SVG = '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="12" height="10" rx="2"/><rect x="14" y="9" width="7" height="11" rx="1.5"/></svg>';
@@ -461,7 +1112,7 @@ async function renderAudioState() {
 
     const num = document.createElement("span");
     num.className = "batch-idx";
-    num.textContent = AR.format(idx + 1);
+    num.textContent = fmtNum(idx + 1);
 
     const name = document.createElement("span");
     name.className = "batch-name";
@@ -476,7 +1127,6 @@ async function renderAudioState() {
     const actions = document.createElement("div");
     actions.className = "batch-actions";
 
-    // Inline pencil edit button
     const editBtn = document.createElement("button");
     editBtn.type = "button";
     editBtn.className = "batch-icon-btn";
@@ -493,7 +1143,6 @@ async function renderAudioState() {
       inp.className = "batch-input";
       inp.value = entry.title;
       inp.enterKeyHint = "done";
-      inp.setAttribute("aria-label", "اسم الفيديو الناتج");
       name.replaceWith(inp);
       inp.focus();
       inp.select();
@@ -503,7 +1152,6 @@ async function renderAudioState() {
         const val = inp.value.trim();
         if (val) entry.title = val;
         name.textContent = entry.title;
-        editBtn.setAttribute("aria-label", `تعديل اسم ${entry.title}`);
         editBtn.innerHTML = PENCIL_SVG;
         editBtn.classList.remove("is-active");
         inp.replaceWith(name);
@@ -516,7 +1164,6 @@ async function renderAudioState() {
       });
     });
 
-    // Per-item shape override toggle button + collapsible drawer
     const shapeBtn = document.createElement("button");
     shapeBtn.type = "button";
     shapeBtn.className = "batch-icon-btn" + (entry.shape ? " is-active" : "");
@@ -530,10 +1177,10 @@ async function renderAudioState() {
     const seg = document.createElement("div");
     seg.className = "batch-seg";
     const opts = [
-      { v: null, label: "الأساسي" },
-      { v: "landscape", label: "عرضي" },
-      { v: "portrait", label: "طولي" },
-      { v: "both", label: "الاتنين" },
+      { v: null, label: getLang() === "en" ? "Default" : "الأساسي" },
+      { v: "landscape", label: t("shapeLandscape") },
+      { v: "portrait", label: t("shapePortrait") },
+      { v: "both", label: t("shapeBoth") },
     ];
     const segBtns = opts.map((o) => {
       const b = document.createElement("button");
@@ -585,10 +1232,11 @@ async function renderAudioState() {
     li.append(row, panel);
     list.append(li);
   });
+  renderTimelineUi();
   renderPreview();
 }
 
-// The crop box starts in the video's shape, so the picture fills it with no blurred edges.
+/* ---------- Image picking & crop ---------- */
 const cropRatio = () => (state.shape === "both" ? "free" : state.shape);
 let cropMod = null;
 async function askCrop(img, start) {
@@ -597,10 +1245,8 @@ async function askCrop(img, start) {
 }
 
 $("pickImage").addEventListener("click", () => $("imageInput").click());
-// Shared by the file input and by a picture shared to the app from another app.
 async function adoptImage(blob) {
   const picked = await shrinkImage(blob);
-  // Cancelling the crop keeps the whole new picture.
   const crop = await askCrop(picked.img, null);
   setImage(picked.blob, picked.img, crop || null);
   idb.set("lastImage", picked.blob);
@@ -613,13 +1259,13 @@ $("imageInput").addEventListener("change", async () => {
   try {
     await adoptImage(f);
   } catch {
-    hint("الصورة دي مافتحتش. جرّب صورة تانية.");
+    hint(getLang() === "en" ? "Could not open this image. Try another one." : "الصورة دي مافتحتش. جرّب صورة تانية.");
   }
 });
 $("cropImage").addEventListener("click", async () => {
   if (!state.image) return;
   const crop = await askCrop(state.image, state.crop);
-  if (crop === undefined) return; // cancelled
+  if (crop === undefined) return;
   state.crop = crop;
   idb.set("lastCrop", crop || undefined);
   paintThumb();
@@ -654,13 +1300,805 @@ function setImage(blob, img, crop) {
   state.image = img;
   state.crop = img ? crop : null;
   paintThumb();
-  $("imageValue").textContent = blob ? "آخر صورة اخترتها" : "من غير صورة";
-  $("pickImage").textContent = blob ? "تغيير" : "اختار صورة";
+  $("imageValue").textContent = blob ? t("imageLast") : t("imageNone");
+  $("pickImage").textContent = blob ? t("changeAction") : t("pickImage");
   $("cropImage").hidden = !blob;
   $("clearImage").hidden = !blob;
   $("imageRow").classList.toggle("has-image", !!blob);
   renderPreview();
 }
+
+/* ---------- STUDIO PANEL 1: TRIM & SPLIT TIMELINE ---------- */
+function renderTimelineUi() {
+  const tl = state.timeline;
+  const canTrim = Boolean(tl && tl.sourceDuration > 0 && (state.sourceMode === "video" || state.audios.length === 1));
+  $("trimCard").hidden = !canTrim;
+  if (!canTrim) {
+    $("segTrack").textContent = "";
+    return;
+  }
+
+  const ranges = getSegmentRanges(tl);
+  const total = editedDuration(tl);
+  const edited = hasEdits(tl);
+
+  const pill = $("trimPill");
+  pill.classList.toggle("is-active", edited);
+  if (edited) {
+    pill.textContent = getLang() === "en"
+      ? `${fmtNum(ranges.length)} clips · ${fmtDuration(total)}`
+      : `${fmtNum(ranges.length)} مقاطع · ${fmtDuration(total)}`;
+  } else {
+    pill.textContent = fmtDuration(total);
+  }
+
+  $("trimUndoBtn").disabled = !canUndo(tl);
+  $("trimResetBtn").disabled = !edited;
+
+  // Visual segment strip inside the preview scrubber
+  const track = $("segTrack");
+  track.textContent = "";
+  for (const r of ranges) {
+    const piece = document.createElement("div");
+    piece.className = "seg-track-piece";
+    piece.style.flex = String(Math.max(0.05, r.dur));
+    track.append(piece);
+  }
+
+  // Segment list with jump-to & remove buttons (for deleting middle sections!)
+  const list = $("segList");
+  list.textContent = "";
+  ranges.forEach((r, idx) => {
+    const li = document.createElement("li");
+    li.className = "seg-item";
+
+    const num = document.createElement("span");
+    num.className = "seg-item-idx";
+    num.textContent = fmtNum(idx + 1);
+
+    const info = document.createElement("div");
+    info.className = "seg-item-info";
+    const rng = document.createElement("span");
+    rng.className = "seg-item-range";
+    rng.textContent = `${fmtTimecodeShort(r.srcStart)} → ${fmtTimecodeShort(r.srcEnd)}`;
+    const durEl = document.createElement("span");
+    durEl.className = "seg-item-dur";
+    durEl.textContent = getLang() === "en"
+      ? `Duration: ${fmtTimecodeShort(r.dur)}`
+      : `المدة: ${fmtTimecodeShort(r.dur)}`;
+    info.append(rng, durEl);
+
+    const playBtn = document.createElement("button");
+    playBtn.type = "button";
+    playBtn.className = "cue-mini-btn";
+    playBtn.textContent = t("capJump");
+    playBtn.addEventListener("click", () => {
+      seekMediaToEditedTime(r.editStart + 0.02);
+      startPreviewPlayback();
+    });
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "cue-mini-btn is-del";
+    delBtn.textContent = t("trimDeleteSeg");
+    delBtn.disabled = ranges.length <= 1;
+    delBtn.addEventListener("click", () => {
+      pausePreview();
+      const res = deleteSegment(tl, idx);
+      if (!res.ok) {
+        hint(t("trimKeepOneHint"));
+        return;
+      }
+      if (state.cues.length) {
+        state.cues = remapCuesAfterCut(state.cues, res.cutStart, res.cutEnd, ensureWordTimings);
+        renderCueList();
+        renderCaptionPill();
+      }
+      state.playTime = Math.min(state.playTime, editedDuration(tl));
+      renderTimelineUi();
+      renderBgAudioState();
+      seekMediaToEditedTime(Math.max(0, res.cutStart - 0.1));
+    });
+
+    li.append(num, info, playBtn, delBtn);
+    list.append(li);
+  });
+
+  for (const r of document.querySelectorAll('input[name="cutTransition"]')) {
+    r.checked = r.value === tl.transition;
+  }
+}
+
+$("splitHereBtn").addEventListener("click", () => {
+  if (!state.timeline) return;
+  pausePreview();
+  const res = splitAtEditTime(state.timeline, state.playTime);
+  if (!res.ok) {
+    hint(getLang() === "en"
+      ? "Move the scrubber inside a clip (away from edges) to split it."
+      : "حرّك المؤشر جوه المقطع (بعيد عن البداية والنهاية) عشان تقسّمه.");
+    return;
+  }
+  hint("");
+  renderTimelineUi();
+  renderPreview();
+});
+
+$("trimStartBtn").addEventListener("click", () => {
+  if (!state.timeline) return;
+  pausePreview();
+  const res = trimStartAtEditTime(state.timeline, state.playTime);
+  if (!res.ok) return;
+  if (state.cues.length) {
+    state.cues = remapCuesAfterCut(state.cues, res.cutStart, res.cutEnd, ensureWordTimings);
+    renderCueList();
+    renderCaptionPill();
+  }
+  renderTimelineUi();
+  renderBgAudioState();
+  seekMediaToEditedTime(res.cutStart);
+});
+
+$("trimEndBtn").addEventListener("click", () => {
+  if (!state.timeline) return;
+  pausePreview();
+  const res = trimEndAtEditTime(state.timeline, state.playTime);
+  if (!res.ok) return;
+  if (state.cues.length) {
+    state.cues = remapCuesAfterCut(state.cues, res.cutStart, res.cutEnd, ensureWordTimings);
+    renderCueList();
+    renderCaptionPill();
+  }
+  renderTimelineUi();
+  renderBgAudioState();
+  seekMediaToEditedTime(Math.max(0, res.cutStart - 0.1));
+});
+
+$("trimUndoBtn").addEventListener("click", () => {
+  if (!state.timeline) return;
+  pausePreview();
+  if (undoTimeline(state.timeline)) {
+    renderTimelineUi();
+    renderBgAudioState();
+    seekMediaToEditedTime(Math.min(state.playTime, editedDuration(state.timeline)));
+  }
+});
+
+$("trimResetBtn").addEventListener("click", () => {
+  if (!state.timeline) return;
+  pausePreview();
+  if (resetTimeline(state.timeline)) {
+    renderTimelineUi();
+    renderBgAudioState();
+    seekMediaToEditedTime(0);
+  }
+});
+
+document.querySelectorAll('input[name="cutTransition"]').forEach((r) =>
+  r.addEventListener("change", () => {
+    if (state.timeline) state.timeline.transition = r.value;
+    renderPreview();
+  }));
+
+/* ---------- STUDIO PANEL 2: AUTOMATED CAPTIONS ---------- */
+function renderCaptionPill() {
+  const pill = $("captionsPill");
+  const active = isCaptionsActive();
+  pill.classList.toggle("is-active", active);
+  if (active) {
+    pill.textContent = getLang() === "en"
+      ? `${fmtNum(state.cues.length)} lines`
+      : `${fmtNum(state.cues.length)} سطر`;
+  } else if (state.captionsEnabled) {
+    pill.textContent = t("capOn");
+  } else {
+    pill.textContent = t("capOff");
+  }
+  for (const r of document.querySelectorAll('input[name="captionsEnabled"]')) {
+    r.checked = (r.value === "on") === state.captionsEnabled;
+  }
+}
+
+document.querySelectorAll('input[name="captionsEnabled"]').forEach((r) =>
+  r.addEventListener("change", () => {
+    state.captionsEnabled = r.value === "on";
+    if (state.captionsEnabled && !state.cues.length) {
+      // Load sample cues automatically if user turns captions on before generating/importing
+      state.cues = SAMPLE_CUES.map((c) => ensureWordTimings({ ...c, id: makeCueId() }));
+      renderCueList();
+    }
+    if (state.captionsEnabled) state.moveTarget = "caption";
+    renderCaptionPill();
+    renderPreview();
+  }));
+
+// Visual 6-style picker
+function buildStyleCards() {
+  const grid = $("captionStyleGrid");
+  grid.textContent = "";
+  const en = getLang() === "en";
+  for (const st of CAPTION_STYLES) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "style-card" + (state.captionStyle === st.id ? " is-selected" : "");
+    btn.setAttribute("role", "radio");
+    btn.setAttribute("aria-checked", String(state.captionStyle === st.id));
+    btn.style.setProperty("--hl-color", state.highlightColor);
+
+    const prev = document.createElement("div");
+    prev.className = "style-preview" + (st.backdrop ? " is-backdrop" : "") + (st.stroke ? " is-stroke" : "");
+    const inner = document.createElement("div");
+    inner.className = "style-preview-inner";
+
+    const ar = document.createElement("div");
+    ar.className = "style-preview-ar";
+    ar.style.fontFamily = st.arFont;
+    ar.style.fontWeight = String(st.arWeight);
+    if (st.textColor) ar.style.color = st.textColor;
+
+    if (st.karaoke) {
+      const words = st.sampleAr.split(" ");
+      words.forEach((w, idx) => {
+        const sp = document.createElement("span");
+        sp.textContent = (idx ? " " : "") + w;
+        if (idx === 1) sp.className = "kw-active";
+        else if (idx > 1) sp.className = "kw-muted";
+        ar.append(sp);
+      });
+    } else {
+      ar.textContent = st.sampleAr;
+    }
+    inner.append(ar);
+
+    if (st.divider) {
+      const rule = document.createElement("div");
+      rule.className = "style-preview-rule";
+      rule.style.margin = "3px auto";
+      inner.append(rule);
+    }
+
+    const enEl = document.createElement("div");
+    enEl.className = "style-preview-en";
+    enEl.style.fontFamily = st.enFont;
+    enEl.style.fontStyle = st.enStyle || "normal";
+    enEl.style.fontWeight = String(st.enWeight || 400);
+    enEl.textContent = st.sampleEn;
+    inner.append(enEl);
+
+    prev.append(inner);
+
+    const meta = document.createElement("div");
+    meta.className = "style-meta";
+    const nameEl = document.createElement("span");
+    nameEl.className = "style-name";
+    nameEl.textContent = en ? st.nameEn : st.nameAr;
+    const descEl = document.createElement("span");
+    descEl.className = "style-desc";
+    descEl.textContent = en ? st.descEn : st.descAr;
+    meta.append(nameEl, descEl);
+
+    btn.append(prev, meta);
+    btn.addEventListener("click", () => {
+      state.captionStyle = st.id;
+      prefs.set("capStyle", st.id);
+      if (!state.captionsEnabled) {
+        state.captionsEnabled = true;
+        if (!state.cues.length) {
+          state.cues = SAMPLE_CUES.map((c) => ensureWordTimings({ ...c, id: makeCueId() }));
+          renderCueList();
+        }
+        renderCaptionPill();
+      }
+      buildStyleCards();
+      renderPreview();
+    });
+    grid.append(btn);
+  }
+}
+
+// Highlight color swatches + custom color input
+function buildHighlightSwatches() {
+  const row = $("highlightSwatches");
+  // Keep custom color picker at the end
+  const customLabel = row.querySelector(".custom-color");
+  for (const old of row.querySelectorAll(".swatch")) old.remove();
+
+  for (const sw of HIGHLIGHT_SWATCHES) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "swatch" + (state.highlightColor.toLowerCase() === sw.hex.toLowerCase() ? " is-on" : "");
+    b.style.background = sw.hex;
+    b.setAttribute("aria-label", getLang() === "en" ? sw.nameEn : sw.nameAr);
+    b.addEventListener("click", () => applyHighlightColor(sw.hex));
+    row.insertBefore(b, customLabel);
+  }
+  $("highlightColorInput").value = state.highlightColor;
+  $("highlightHex").textContent = state.highlightColor.toUpperCase();
+}
+
+function applyHighlightColor(hex) {
+  state.highlightColor = hex;
+  prefs.set("capHlColor", hex);
+  buildHighlightSwatches();
+  buildStyleCards();
+  renderPreview();
+}
+
+$("highlightColorInput").addEventListener("input", (e) => {
+  applyHighlightColor(e.target.value);
+});
+
+// Font override, language mode, size slider, quick positions
+$("capFontOverride").value = state.captionFont;
+$("capFontOverride").addEventListener("change", (e) => {
+  state.captionFont = e.target.value;
+  prefs.set("capFont", state.captionFont);
+  renderPreview();
+});
+
+$("capLangMode").value = state.captionLangMode;
+$("capLangMode").addEventListener("change", (e) => {
+  state.captionLangMode = e.target.value;
+  prefs.set("capLangMode", state.captionLangMode);
+  renderPreview();
+});
+
+$("capSizeSlider").value = String(state.captionSize);
+$("capSizeVal").textContent = `${state.captionSize}%`;
+$("capSizeSlider").addEventListener("input", (e) => {
+  state.captionSize = Number(e.target.value) || 100;
+  $("capSizeVal").textContent = `${state.captionSize}%`;
+  prefs.set("capSize", String(state.captionSize));
+  renderPreview();
+});
+
+function syncPosPresetChips() {
+  for (const b of document.querySelectorAll("#capPosPresets .chip-btn")) {
+    const p = POSITION_PRESETS[b.dataset.pos];
+    const match = p && Math.abs(state.captionPos.x - p.x) < 0.03 && Math.abs(state.captionPos.y - p.y) < 0.03;
+    b.classList.toggle("is-on", !!match);
+  }
+}
+for (const b of document.querySelectorAll("#capPosPresets .chip-btn")) {
+  b.addEventListener("click", () => {
+    const p = POSITION_PRESETS[b.dataset.pos];
+    if (!p) return;
+    state.captionPos = { ...p };
+    saveCapPos();
+    syncPosPresetChips();
+    renderPreview();
+  });
+}
+
+/* ---------- AI Provider Key Persistence & Generation ---------- */
+const aiProviderEl = $("aiProvider");
+const aiKeyEl = $("aiApiKey");
+
+function loadSavedAiKey() {
+  const prov = aiProviderEl.value || "gemini";
+  aiKeyEl.value = prefs.get(`aiKey.${prov}`, "");
+}
+aiProviderEl.value = prefs.get("aiProvider", "gemini");
+loadSavedAiKey();
+
+aiProviderEl.addEventListener("change", () => {
+  prefs.set("aiProvider", aiProviderEl.value);
+  loadSavedAiKey();
+});
+aiKeyEl.addEventListener("input", () => {
+  prefs.set(`aiKey.${aiProviderEl.value}`, aiKeyEl.value.trim());
+});
+$("toggleKeyVis").addEventListener("click", () => {
+  aiKeyEl.type = aiKeyEl.type === "password" ? "text" : "password";
+});
+
+function setAiStatus(msg, isError = false) {
+  const el = $("aiStatus");
+  el.textContent = msg;
+  el.classList.toggle("is-error", isError);
+  el.hidden = !msg;
+}
+
+$("aiGenerateBtn").addEventListener("click", async () => {
+  const mediaFile = state.sourceMode === "video" ? state.videoFile : (state.audios[0] && state.audios[0].file);
+  if (!mediaFile) {
+    setAiStatus(
+      getLang() === "en" ? "Pick a video or audio file first." : "اختار ملف فيديو أو صوت الأول.",
+      true,
+    );
+    return;
+  }
+  const key = aiKeyEl.value.trim();
+  if (!key) {
+    setAiStatus(
+      getLang() === "en" ? "Paste your Gemini, Groq, or OpenAI API key first." : "الصق مفتاح الـ API الأول (تقدر تجيب مفتاح Gemini أو Groq مجاناً في دقيقة).",
+      true,
+    );
+    aiKeyEl.focus();
+    return;
+  }
+
+  const btn = $("aiGenerateBtn");
+  btn.disabled = true;
+  $("aiGenerateLabel").textContent = t("capGenerating");
+  setAiStatus(t("capGenerating"), false);
+
+  try {
+    const cues = await generateAutoCaptions({
+      provider: aiProviderEl.value,
+      apiKey: key,
+      mediaFile,
+      isVideo: state.sourceMode === "video",
+      extractSpeechAudio: async (file) => {
+        const mod = await getEngine();
+        if (!mod.isLoaded()) {
+          setAiStatus(getLang() === "en" ? "Loading audio extractor…" : "جاري تجهيز أداة استخراج الصوت…");
+          await mod.load();
+        }
+        const segs = state.timeline && hasEdits(state.timeline) ? state.timeline.segments : null;
+        return mod.extractSpeechAudio(file, segs);
+      },
+      onStatus: (m) => setAiStatus(m, false),
+    });
+
+    if (!cues.length) throw new Error(getLang() === "en" ? "No captions were returned." : "ماطلعش كلام واضح في الملف.");
+    state.cues = cues;
+    state.captionsEnabled = true;
+    state.moveTarget = "caption";
+    setAiStatus(
+      getLang() === "en"
+        ? `Generated ${fmtNum(cues.length)} caption lines! You can edit any line below.`
+        : `تم توليد ${fmtNum(cues.length)} سطر كابشنز بنجاح! تقدر تعدّل أي سطر تحت.`,
+      false,
+    );
+    renderCaptionPill();
+    renderCueList();
+    renderPreview();
+  } catch (err) {
+    console.error("[ai-captions]", err);
+    setAiStatus(String(err.message || err), true);
+  } finally {
+    btn.disabled = false;
+    $("aiGenerateLabel").textContent = t("capGenerateBtn");
+  }
+});
+
+/* ---------- Caption Import / Paste / Copy Prompt / Sample / Export ---------- */
+$("importSrtBtn").addEventListener("click", () => {
+  $("srtInput").value = "";
+  $("srtInput").click();
+});
+$("srtInput").addEventListener("change", async () => {
+  const f = $("srtInput").files && $("srtInput").files[0];
+  if (!f) return;
+  const txt = await f.text();
+  const parsed = parseCaptionInput(txt);
+  if (!parsed.length) {
+    setAiStatus(getLang() === "en" ? "Could not read captions from that file." : "ماقدرناش نقرأ كابشنز من الملف ده.", true);
+    return;
+  }
+  state.cues = parsed;
+  state.captionsEnabled = true;
+  state.moveTarget = "caption";
+  setAiStatus(getLang() === "en" ? `Imported ${fmtNum(parsed.length)} caption lines.` : `تم استيراد ${fmtNum(parsed.length)} سطر.`, false);
+  renderCaptionPill();
+  renderCueList();
+  renderPreview();
+});
+
+$("importEnSrtBtn").addEventListener("click", () => {
+  $("enSrtInput").value = "";
+  $("enSrtInput").click();
+});
+$("enSrtInput").addEventListener("change", async () => {
+  const f = $("enSrtInput").files && $("enSrtInput").files[0];
+  if (!f) return;
+  const txt = await f.text();
+  state.cues = mergeEnglishSrt(state.cues, txt);
+  state.captionsEnabled = state.cues.length > 0;
+  setAiStatus(getLang() === "en" ? "Merged English translation SRT." : "تم دمج ملف الترجمة الإنجليزية.", false);
+  renderCaptionPill();
+  renderCueList();
+  renderPreview();
+});
+
+$("pasteCaptionsBtn").addEventListener("click", () => {
+  $("pasteBox").hidden = !$("pasteBox").hidden;
+  if (!$("pasteBox").hidden) $("pasteTextarea").focus();
+});
+$("pasteCancelBtn").addEventListener("click", () => {
+  $("pasteBox").hidden = true;
+});
+$("pasteApplyBtn").addEventListener("click", () => {
+  const parsed = parseCaptionInput($("pasteTextarea").value);
+  if (!parsed.length) {
+    setAiStatus(getLang() === "en" ? "Paste valid SRT or JSON captions." : "الصق نص SRT أو JSON صحيح.", true);
+    return;
+  }
+  state.cues = parsed;
+  state.captionsEnabled = true;
+  state.moveTarget = "caption";
+  $("pasteBox").hidden = true;
+  $("pasteTextarea").value = "";
+  setAiStatus(getLang() === "en" ? `Applied ${fmtNum(parsed.length)} caption lines.` : `تم تطبيق ${fmtNum(parsed.length)} سطر.`, false);
+  renderCaptionPill();
+  renderCueList();
+  renderPreview();
+});
+
+$("copyPromptBtn").addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(getExternalAiPrompt());
+    setAiStatus(t("capPromptCopied"), false);
+  } catch {
+    $("pasteBox").hidden = false;
+    $("pasteTextarea").value = getExternalAiPrompt();
+    $("pasteTextarea").select();
+    setAiStatus(t("capPromptCopied"), false);
+  }
+});
+
+$("loadSampleBtn").addEventListener("click", () => {
+  state.cues = SAMPLE_CUES.map((c) => ensureWordTimings({ ...c, id: makeCueId() }));
+  state.captionsEnabled = true;
+  state.moveTarget = "caption";
+  setAiStatus("", false);
+  renderCaptionPill();
+  renderCueList();
+  renderPreview();
+});
+
+$("exportSrtBtn").addEventListener("click", () => {
+  if (!state.cues.length) return;
+  const srt = toSrt(state.cues, "both");
+  const blob = new Blob([srt], { type: "text/plain;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "captions.srt";
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
+
+$("clearCaptionsBtn").addEventListener("click", () => {
+  state.cues = [];
+  state.captionsEnabled = false;
+  setAiStatus("", false);
+  renderCaptionPill();
+  renderCueList();
+  renderPreview();
+});
+
+/* ---------- Caption Cue Editor ---------- */
+function renderCueList() {
+  const list = $("cueList");
+  list.textContent = "";
+  $("capEmptyNote").hidden = state.cues.length > 0;
+
+  state.cues.forEach((cue, idx) => {
+    const li = document.createElement("li");
+    li.className = "cue-item";
+
+    const top = document.createElement("div");
+    top.className = "cue-top";
+
+    const num = document.createElement("span");
+    num.className = "cue-num";
+    num.textContent = fmtNum(idx + 1);
+
+    const startInp = document.createElement("input");
+    startInp.type = "text";
+    startInp.className = "cue-time-input";
+    startInp.value = fmtTimecodeShort(cue.start);
+    startInp.setAttribute("aria-label", t("capStart"));
+    startInp.addEventListener("change", () => {
+      const v = parseTimecode(startInp.value);
+      if (Number.isFinite(v) && v >= 0) {
+        state.cues[idx] = ensureWordTimings({ ...state.cues[idx], start: v, end: Math.max(v + 0.3, state.cues[idx].end) });
+        startInp.value = fmtTimecodeShort(state.cues[idx].start);
+        endInp.value = fmtTimecodeShort(state.cues[idx].end);
+        renderPreview();
+      } else {
+        startInp.value = fmtTimecodeShort(state.cues[idx].start);
+      }
+    });
+
+    const sep = document.createElement("span");
+    sep.className = "cue-time-sep";
+    sep.textContent = "→";
+
+    const endInp = document.createElement("input");
+    endInp.type = "text";
+    endInp.className = "cue-time-input";
+    endInp.value = fmtTimecodeShort(cue.end);
+    endInp.setAttribute("aria-label", t("capEnd"));
+    endInp.addEventListener("change", () => {
+      const v = parseTimecode(endInp.value);
+      if (Number.isFinite(v) && v > state.cues[idx].start + 0.15) {
+        state.cues[idx] = ensureWordTimings({ ...state.cues[idx], end: v });
+        endInp.value = fmtTimecodeShort(state.cues[idx].end);
+        renderPreview();
+      } else {
+        endInp.value = fmtTimecodeShort(state.cues[idx].end);
+      }
+    });
+
+    const actions = document.createElement("div");
+    actions.className = "cue-actions";
+
+    const jumpBtn = document.createElement("button");
+    jumpBtn.type = "button";
+    jumpBtn.className = "cue-mini-btn";
+    jumpBtn.textContent = t("capJump");
+    jumpBtn.addEventListener("click", () => {
+      seekMediaToEditedTime(state.cues[idx].start + 0.02);
+      if (activeMediaDuration() > 0 || state.cues.length > 0) startPreviewPlayback();
+    });
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "cue-mini-btn is-del";
+    delBtn.textContent = t("capDelete");
+    delBtn.addEventListener("click", () => {
+      state.cues.splice(idx, 1);
+      renderCaptionPill();
+      renderCueList();
+      renderPreview();
+    });
+
+    actions.append(jumpBtn, delBtn);
+    top.append(num, startInp, sep, endInp, actions);
+
+    const arInp = document.createElement("input");
+    arInp.type = "text";
+    arInp.className = "cue-text-ar";
+    arInp.value = cue.ar || "";
+    arInp.placeholder = t("capCueArPlaceholder");
+    arInp.addEventListener("input", () => {
+      state.cues[idx] = ensureWordTimings({ ...state.cues[idx], ar: arInp.value });
+      state.playTime = Math.max(state.cues[idx].start + 0.1, Math.min(state.playTime, state.cues[idx].end - 0.05));
+      if (state.playTime < state.cues[idx].start || state.playTime > state.cues[idx].end) {
+        state.playTime = state.cues[idx].start + (state.cues[idx].end - state.cues[idx].start) * 0.4;
+      }
+      renderPreview();
+    });
+
+    const enInp = document.createElement("input");
+    enInp.type = "text";
+    enInp.className = "cue-text-en";
+    enInp.value = cue.en || "";
+    enInp.placeholder = t("capCueEnPlaceholder");
+    enInp.addEventListener("input", () => {
+      state.cues[idx] = ensureWordTimings({ ...state.cues[idx], en: enInp.value });
+      renderPreview();
+    });
+
+    li.append(top, arInp, enInp);
+    list.append(li);
+  });
+}
+
+$("addCueBtn").addEventListener("click", () => {
+  const last = state.cues[state.cues.length - 1];
+  const start = last ? +(last.end + 0.1).toFixed(2) : +state.playTime.toFixed(2);
+  const end = +(start + 3.0).toFixed(2);
+  state.cues.push(ensureWordTimings({
+    id: makeCueId(),
+    start,
+    end,
+    ar: "",
+    en: "",
+  }));
+  state.captionsEnabled = true;
+  state.moveTarget = "caption";
+  renderCaptionPill();
+  renderCueList();
+  renderPreview();
+  const inputs = $("cueList").querySelectorAll(".cue-text-ar");
+  if (inputs.length) inputs[inputs.length - 1].focus();
+});
+
+/* ---------- STUDIO PANEL 3: BACKGROUND AUDIO MIXER ---------- */
+$("pickBgAudio").addEventListener("click", () => {
+  $("bgAudioInput").value = "";
+  $("bgAudioInput").click();
+});
+$("bgAudioInput").addEventListener("change", async () => {
+  const f = $("bgAudioInput").files && $("bgAudioInput").files[0];
+  if (!f) return;
+  if (!isAudioFile(f)) {
+    hint(getLang() === "en" ? "Choose a valid audio file for background sound." : "اختار ملف صوت سليم للخلفية.");
+    return;
+  }
+  pausePreview();
+  if (previewBgUrl) URL.revokeObjectURL(previewBgUrl);
+  state.bgAudioFile = f;
+  state.bgAudioDuration = 0;
+  previewBgUrl = URL.createObjectURL(f);
+  previewBgEl.src = previewBgUrl;
+  previewBgEl.load();
+  renderBgAudioState();
+  const d = await probeMediaDuration(f, "audio");
+  if (state.bgAudioFile === f) {
+    state.bgAudioDuration = d;
+    renderBgAudioState();
+  }
+});
+
+$("clearBgAudio").addEventListener("click", () => {
+  pausePreview();
+  state.bgAudioFile = null;
+  state.bgAudioDuration = 0;
+  if (previewBgUrl) { URL.revokeObjectURL(previewBgUrl); previewBgUrl = ""; }
+  previewBgEl.removeAttribute("src");
+  renderBgAudioState();
+});
+
+function renderBgAudioState() {
+  const f = state.bgAudioFile;
+  const pill = $("bgAudioPill");
+  pill.classList.toggle("is-active", !!f);
+  pill.textContent = f ? `${state.bgVolume}%` : t("capOff");
+  $("bgAudioValue").textContent = f
+    ? (state.bgAudioDuration ? `${f.name} · ${fmtDuration(state.bgAudioDuration)}` : f.name)
+    : t("bgPickEmpty");
+  $("pickBgAudio").textContent = f ? t("changeAction") : t("pickAction");
+  $("clearBgAudio").hidden = !f;
+  $("bgControls").hidden = !f;
+
+  const note = $("bgLoopNote");
+  const mainDur = activeMediaDuration();
+  if (f && state.bgAudioDuration > 0 && mainDur > 0 && state.bgAudioDuration < mainDur - 0.5) {
+    const repeats = Math.ceil(mainDur / state.bgAudioDuration);
+    note.hidden = false;
+    note.classList.remove("is-error");
+    if (state.bgLoop) {
+      note.textContent = getLang() === "en"
+        ? `Background audio (${fmtDuration(state.bgAudioDuration)}) is shorter than the video (${fmtDuration(mainDur)}) — it will loop ${fmtNum(repeats)}× seamlessly.`
+        : `الصوت الخلفي (${fmtDuration(state.bgAudioDuration)}) أقصر من الفيديو (${fmtDuration(mainDur)}) — هيتكرر تلقائي ${fmtNum(repeats)} مرات عشان يكفي الفيديو كله.`;
+    } else {
+      note.textContent = getLang() === "en"
+        ? `Background audio (${fmtDuration(state.bgAudioDuration)}) will play once and stop before the video ends.`
+        : `الصوت الخلفي (${fmtDuration(state.bgAudioDuration)}) هيشتغل مرة واحدة ويقف قبل آخر الفيديو.`;
+    }
+  } else {
+    note.hidden = true;
+  }
+
+  $("bgVolSlider").value = String(state.bgVolume);
+  $("bgVolVal").textContent = `${state.bgVolume}%`;
+  $("origVolSlider").value = String(state.origVolume);
+  $("origVolVal").textContent = `${state.origVolume}%`;
+  for (const r of document.querySelectorAll('input[name="bgLoop"]')) {
+    r.checked = (r.value === "loop") === state.bgLoop;
+  }
+  $("bgFadeOut").checked = state.bgFadeOut;
+}
+
+$("bgVolSlider").addEventListener("input", (e) => {
+  state.bgVolume = Number(e.target.value) || 0;
+  $("bgVolVal").textContent = `${state.bgVolume}%`;
+  prefs.set("bgVol", String(state.bgVolume));
+  renderBgAudioState();
+  syncPreviewVolumes();
+});
+$("origVolSlider").addEventListener("input", (e) => {
+  state.origVolume = Number(e.target.value) || 0;
+  $("origVolVal").textContent = `${state.origVolume}%`;
+  prefs.set("origVol", String(state.origVolume));
+  syncPreviewVolumes();
+});
+document.querySelectorAll('input[name="bgLoop"]').forEach((r) =>
+  r.addEventListener("change", () => {
+    state.bgLoop = r.value === "loop";
+    prefs.set("bgLoop", r.value);
+    previewBgEl.loop = state.bgLoop;
+    renderBgAudioState();
+  }));
+$("bgFadeOut").addEventListener("change", (e) => {
+  state.bgFadeOut = e.target.checked;
+  prefs.set("bgFade", state.bgFadeOut ? "1" : "0");
+});
 
 function hint(msg) {
   $("formHint").textContent = msg;
@@ -690,24 +2128,22 @@ function setProgress(ratio) {
   const pct = Math.max(0, Math.min(100, Math.round(ratio * 100)));
   if (pct === shownPct) return;
   shownPct = pct;
-  // touch only the cells that change
   const on = Math.round((pct / 100) * CELLS);
   for (let i = Math.min(on, cellsOn); i < Math.max(on, cellsOn); i++) cells[i].classList.toggle("on", i < on);
   cellsOn = on;
   $("lattice").setAttribute("aria-valuenow", String(pct));
-  $("percent").textContent = AR.format(pct);
+  $("percent").textContent = fmtNum(pct);
 }
 
 const PREFIX_STEPS = new Set(["download", "read", "audio"]);
 function buildSteps(shapes, firstTime) {
   const steps = [];
-  if (firstTime) steps.push({ id: "download", label: "تجهيز الأداة", weight: 3 });
-  steps.push({ id: "read", label: "قراءة التسجيل", weight: 0.3 });
-  steps.push({ id: "audio", label: "تجهيز الصوت", weight: 4 });
+  if (firstTime) steps.push({ id: "download", label: stageLabel("download"), weight: 3 });
+  steps.push({ id: "read", label: stageLabel("read"), weight: 0.3 });
+  steps.push({ id: "audio", label: stageLabel("audio"), weight: 4 });
   for (const s of shapes) {
-    const n = s === "landscape" ? "العرضي" : "الطولي";
-    steps.push({ id: `frame-${s}`, label: `رسم صورة الفيديو ${n}`, weight: 2.5 });
-    steps.push({ id: `mux-${s}`, label: `تركيب الفيديو ${n}`, weight: 0.5 });
+    steps.push({ id: `frame-${s}`, label: stageLabel(`frame-${s}`), weight: 3.5 });
+    steps.push({ id: `mux-${s}`, label: stageLabel(`mux-${s}`), weight: 0.7 });
   }
   const total = steps.reduce((a, s) => a + s.weight, 0);
   const ol = $("steps");
@@ -720,7 +2156,6 @@ function buildSteps(shapes, firstTime) {
   const done = new Map();
   let current = null;
   let queued = false;
-  // ffmpeg reports progress many times a second; paint at most once per frame.
   const paint = () => {
     queued = false;
     let acc = 0;
@@ -728,8 +2163,6 @@ function buildSteps(shapes, firstTime) {
     for (const s of steps) {
       let v = done.get(s.id) ?? 0;
       if (s.id === current) reachedCurrent = true;
-      // Auto-complete only sequential prefix steps (download/read/audio) so parallel
-      // landscape + portrait shapes never prematurely mark each other done.
       if (!reachedCurrent && PREFIX_STEPS.has(s.id) && v < 1) {
         v = 1;
         done.set(s.id, 1);
@@ -762,19 +2195,19 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && running) keepAwake(true);
 });
 
-/* ---------- make ---------- */
+/* ---------- engines & make ---------- */
 let engine = null;
 let engineModPromise = null;
 let wcModPromise = null;
+let studioModPromise = null;
 const activeAborts = new Set();
 let running = false;
-let job = 0; // bumps on every start and cancel, so a stale run cannot touch the screen
+let job = 0;
 
 function setRunning(v) {
   running = v;
   $("homeBtn").disabled = v;
 }
-
 function getEngine() {
   engineModPromise = engineModPromise || import("./engine.js").then((m) => { engine = m; return m; });
   return engineModPromise;
@@ -783,8 +2216,11 @@ function getWebCodecs() {
   wcModPromise = wcModPromise || import("./engine-webcodecs.js");
   return wcModPromise;
 }
+function getStudioEngine() {
+  studioModPromise = studioModPromise || import("./engine-studio.js");
+  return studioModPromise;
+}
 
-// Preload/compile the WASM core in the background while the user fills out the form.
 async function warmEngine({ onlyIfCached = false } = {}) {
   try {
     const mod = await getEngine();
@@ -797,24 +2233,35 @@ async function warmEngine({ onlyIfCached = false } = {}) {
 $("makeBtn").addEventListener("click", make);
 async function make() {
   if (running) return;
-  if (!state.audios.length) {
-    $("pickAudio").classList.add("is-missing");
-    hint("اختار تسجيل الدرس الأول.");
-    $("pickAudio").focus();
-    return;
+  pausePreview();
+
+  if (state.sourceMode === "video") {
+    if (!state.videoFile) {
+      $("pickVideo").classList.add("is-missing");
+      hint(getLang() === "en" ? "Choose a video file first." : "اختار ملف الفيديو الأول.");
+      $("pickVideo").focus();
+      return;
+    }
+  } else {
+    if (!state.audios.length) {
+      $("pickAudio").classList.add("is-missing");
+      hint(getLang() === "en" ? "Choose an audio recording first." : "اختار تسجيل الصوت الأول.");
+      $("pickAudio").focus();
+      return;
+    }
+    const isBatch = state.audios.length > 1;
+    const title = $("title").value.trim();
+    if (!isBatch && !title && state.textMode !== "none") {
+      hint(getLang() === "en" ? "Enter a video title, or switch to Image only." : "اكتب عنوان الدرس أو اختار «الصورة بس».");
+      $("title").focus();
+      return;
+    }
   }
-  const isBatch = state.audios.length > 1;
-  const title = $("title").value.trim();
-  if (!isBatch && !title && state.textMode !== "none") {
-    hint("اكتب عنوان الدرس.");
-    $("title").focus();
-    return;
-  }
+
   hint("");
   clearResults();
   setRunning(true);
   const my = ++job;
-  const shapes = visibleShapes();
   buildLattice();
   setProgress(0);
   $("workResults").hidden = true;
@@ -823,10 +2270,13 @@ async function make() {
   keepAwake(true);
 
   try {
-    if (isBatch) {
-      await runBatch(my, shapes);
+    if (state.sourceMode === "video") {
+      await runVideoProject(my);
+    } else if (state.audios.length > 1) {
+      await runBatch(my, visibleShapes());
     } else {
-      await runSingle(my, shapes, title);
+      const title = $("title").value.trim() || titleFromFile(state.audios[0].file);
+      await runSingleAudioProject(my, visibleShapes(), title);
     }
   } catch (err) {
     if (my === job) showError(err);
@@ -838,8 +2288,111 @@ async function make() {
   }
 }
 
-async function runSingle(my, shapes, title) {
-  $("workTitle").textContent = "بنعمل الفيديو…";
+/* ---------- Export Path A: Existing Video + Cuts/Splits + Captions + Background Audio ---------- */
+async function runVideoProject(my) {
+  $("workTitle").textContent = t("workingTitle");
+  $("batchStatus").hidden = true;
+  $("batchQueue").hidden = true;
+  $("steps").hidden = false;
+
+  const shape = state.videoShape;
+  const cutsExist = hasEdits(state.timeline);
+  const captionsExist = isCaptionsActive();
+  const bgExist = Boolean(state.bgAudioFile);
+  const volChanged = state.origVolume !== 100;
+  const needsReencode = cutsExist || captionsExist || shape !== "original";
+
+  const mod = await getEngine();
+  const firstTime = !mod.isLoaded();
+  const step = buildSteps([shape], firstTime);
+  if (firstTime) {
+    step("download", 0);
+    await mod.load((r) => { if (my === job) step("download", r * 0.97); });
+    if (my !== job) return;
+    step("download", 1);
+  }
+
+  const outTitle = titleFromFile(state.videoFile);
+
+  // Fast path: video only needs background audio / volume change (no cuts, no captions, original aspect)
+  if (!needsReencode && (bgExist || volChanged)) {
+    const mixed = await mod.prepareStudioAudio({
+      mainFile: state.videoFile,
+      segments: state.timeline ? state.timeline.segments : null,
+      transition: state.timeline ? state.timeline.transition : "fade",
+      fadeSec: state.timeline ? state.timeline.fadeSec : 0.32,
+      origVolume: state.origVolume / 100,
+      bgFile: state.bgAudioFile,
+      bgVolume: state.bgVolume / 100,
+      bgLoop: state.bgLoop,
+      bgFadeOut: state.bgFadeOut,
+      targetDuration: state.videoDuration,
+      onStage: (id, r) => { if (my === job) step(id, r); },
+    });
+    if (my !== job) return;
+    step(`frame-${shape}`, 1);
+    const blob = await mod.muxVideoWithAudio(
+      state.videoFile,
+      mixed.bytes,
+      outTitle,
+      mixed.duration,
+      (id, r) => { if (my === job) step(id, r); },
+    );
+    if (my !== job) return;
+    finishSingleResult(shape, blob, outTitle);
+    return;
+  }
+
+  // If absolutely nothing changed (no cuts, no captions, no bg audio, original shape), still prepare cleanly
+  const mixed = await mod.prepareStudioAudio({
+    mainFile: state.videoFile,
+    segments: state.timeline ? state.timeline.segments : null,
+    transition: state.timeline ? state.timeline.transition : "fade",
+    fadeSec: state.timeline ? state.timeline.fadeSec : 0.32,
+    origVolume: state.origVolume / 100,
+    bgFile: state.bgAudioFile,
+    bgVolume: state.bgVolume / 100,
+    bgLoop: state.bgLoop,
+    bgFadeOut: state.bgFadeOut,
+    targetDuration: state.videoDuration,
+    onStage: (id, r) => { if (my === job) step(id, r); },
+  });
+  if (my !== job) return;
+
+  const ac = new AbortController();
+  activeAborts.add(ac);
+  try {
+    const { renderEditedVideo } = await getStudioEngine();
+    const blob = await renderEditedVideo({
+      videoFile: state.videoFile,
+      shape,
+      m4aBytes: mixed.bytes,
+      timeline: state.timeline || createTimeline(mixed.duration),
+      cues: captionsExist ? state.cues : [],
+      captionOpts: currentCaptionOpts(),
+      stageKey: `frame-${shape}`,
+      muxKey: `mux-${shape}`,
+      onStage: (id, r) => { if (my === job) step(id, r); },
+      signal: ac.signal,
+    });
+    if (my !== job) return;
+    finishSingleResult(shape, blob, outTitle);
+  } finally {
+    activeAborts.delete(ac);
+  }
+}
+
+function finishSingleResult(shape, blob, title) {
+  setProgress(1);
+  $("doneTitle").textContent = t("doneTitleSingle");
+  const cards = new Map();
+  cards.set(shape, buildResultCard(shape, blob, [shape], title));
+  showResultCards(cards, [shape]);
+}
+
+/* ---------- Export Path B: Single Audio + Image (+ optional Captions / Cuts / Background Audio) ---------- */
+async function runSingleAudioProject(my, shapes, title) {
+  $("workTitle").textContent = t("workingTitle");
   $("batchStatus").hidden = true;
   $("batchQueue").hidden = true;
   $("steps").hidden = false;
@@ -849,22 +2402,154 @@ async function runSingle(my, shapes, title) {
     if (my !== job) return;
     const card = buildResultCard(shape, blob, shapes, title);
     cards.set(shape, card);
-    // In "both" mode, let the user save/share shape 1 immediately while shape 2 encodes.
     if (shapes.length > 1 && cards.size < shapes.length) {
       $("workResults").append(card);
       $("workResults").hidden = false;
-      $("workTitle").textContent = shape === "landscape"
-        ? "الفيديو العرضي جاهز — بنكمّل الطولي…"
-        : "الفيديو الطولي جاهز — بنكمّل العرضي…";
     }
   };
 
+  const mainFile = state.audios[0].file;
+  const captionsExist = isCaptionsActive();
+  const cutsExist = hasEdits(state.timeline);
+  const bgExist = Boolean(state.bgAudioFile);
+  const volChanged = state.origVolume !== 100;
+  const needsAudioProcess = cutsExist || bgExist || volChanged;
+
+  // Sub-path B1: Animated Captions enabled -> render with WebCodecs Studio Engine
+  if (captionsExist) {
+    const mod = await getEngine();
+    const firstTime = !mod.isLoaded();
+    const step = buildSteps(shapes, firstTime);
+    if (firstTime) {
+      step("download", 0);
+      await mod.load((r) => { if (my === job) step("download", r * 0.97); });
+      if (my !== job) return;
+      step("download", 1);
+    }
+
+    const mixed = await mod.prepareStudioAudio({
+      mainFile,
+      segments: state.timeline ? state.timeline.segments : null,
+      transition: state.timeline ? state.timeline.transition : "fade",
+      fadeSec: state.timeline ? state.timeline.fadeSec : 0.32,
+      origVolume: state.origVolume / 100,
+      bgFile: state.bgAudioFile,
+      bgVolume: state.bgVolume / 100,
+      bgLoop: state.bgLoop,
+      bgFadeOut: state.bgFadeOut,
+      targetDuration: state.audioDuration,
+      onStage: (id, r) => { if (my === job) step(id, r); },
+    });
+    if (my !== job) return;
+
+    const ac = new AbortController();
+    activeAborts.add(ac);
+    try {
+      const { renderStillWithCaptions } = await getStudioEngine();
+      const baseOpts = frameOptions(title, $("name").value.trim());
+      for (const s of shapes) {
+        const blob = await renderStillWithCaptions({
+          frameOpts: { ...baseOpts, pos: state.pos[s] },
+          width: SIZES[s].w,
+          height: SIZES[s].h,
+          m4aBytes: mixed.bytes,
+          duration: mixed.duration,
+          timeline: state.timeline,
+          cues: state.cues,
+          captionOpts: currentCaptionOpts(),
+          stageKey: `frame-${s}`,
+          muxKey: `mux-${s}`,
+          onStage: (id, r) => { if (my === job) step(id, r); },
+          signal: ac.signal,
+        });
+        if (my !== job) return;
+        onResult(s, blob);
+      }
+    } finally {
+      activeAborts.delete(ac);
+    }
+    setProgress(1);
+    $("doneTitle").textContent = shapes.length > 1 ? t("doneTitleBoth") : t("doneTitleSingle");
+    showResultCards(cards, shapes);
+    return;
+  }
+
+  // Sub-path B2: No captions, but has cuts or background audio -> mix audio to M4A first, then use fast still-segment mux!
+  let sourceAudioForMux = mainFile;
+  if (needsAudioProcess) {
+    const mod = await getEngine();
+    const firstTime = !mod.isLoaded();
+    const step = buildSteps(shapes, firstTime);
+    if (firstTime) {
+      step("download", 0);
+      await mod.load((r) => { if (my === job) step("download", r * 0.97); });
+      if (my !== job) return;
+      step("download", 1);
+    }
+    const mixed = await mod.prepareStudioAudio({
+      mainFile,
+      segments: state.timeline ? state.timeline.segments : null,
+      transition: state.timeline ? state.timeline.transition : "fade",
+      fadeSec: state.timeline ? state.timeline.fadeSec : 0.32,
+      origVolume: state.origVolume / 100,
+      bgFile: state.bgAudioFile,
+      bgVolume: state.bgVolume / 100,
+      bgLoop: state.bgLoop,
+      bgFadeOut: state.bgFadeOut,
+      targetDuration: state.audioDuration,
+      onStage: (id, r) => { if (my === job) step(id, r); },
+    });
+    if (my !== job) return;
+    sourceAudioForMux = new File([mixed.bytes], "mixed.m4a", { type: "audio/mp4" });
+
+    const frames = {};
+    const o = frameOptions(title, $("name").value.trim());
+    for (const s of shapes) frames[s] = await renderJpeg({ ...o, pos: state.pos[s] }, SIZES[s].w, SIZES[s].h);
+    if (my !== job) return;
+
+    let usedWebCodecs = false;
+    if (typeof VideoEncoder !== "undefined") {
+      const ac = new AbortController();
+      activeAborts.add(ac);
+      try {
+        const { tryMakeVideosWebCodecs } = await getWebCodecs();
+        const wcOut = await tryMakeVideosWebCodecs(
+          sourceAudioForMux,
+          frames,
+          (id, r) => { if (my === job && id !== "read" && id !== "audio") step(id, r); },
+          { onResult, signal: ac.signal },
+        );
+        usedWebCodecs = !!wcOut;
+      } catch (wcErr) {
+        if (my !== job || ac.signal.aborted) return;
+        clearResults();
+        cards.clear();
+      } finally {
+        activeAborts.delete(ac);
+      }
+    }
+    if (!usedWebCodecs) {
+      await mod.makeVideos(
+        sourceAudioForMux,
+        frames,
+        title,
+        (id, r) => { if (my === job && id !== "read" && id !== "audio") step(id, r); },
+        { onResult },
+      );
+    }
+    if (my !== job) return;
+    setProgress(1);
+    $("doneTitle").textContent = shapes.length > 1 ? t("doneTitleBoth") : t("doneTitleSingle");
+    showResultCards(cards, shapes);
+    return;
+  }
+
+  // Sub-path B3: Original zero-regression fast path (Audio + Image only)
   const frames = {};
   const o = frameOptions(title, $("name").value.trim());
   for (const s of shapes) frames[s] = await renderJpeg({ ...o, pos: state.pos[s] }, SIZES[s].w, SIZES[s].h);
   if (my !== job) return;
 
-  // Fast path: hardware WebCodecs + pure-JS mp4-muxer (zero 32 MB WASM load for M4A/AAC-LC).
   let usedWebCodecs = false;
   if (typeof VideoEncoder !== "undefined") {
     const ac = new AbortController();
@@ -873,7 +2558,7 @@ async function runSingle(my, shapes, title) {
       const wcStep = buildSteps(shapes, false);
       const { tryMakeVideosWebCodecs } = await getWebCodecs();
       const wcOut = await tryMakeVideosWebCodecs(
-        state.audios[0].file,
+        mainFile,
         frames,
         (id, r) => { if (my === job) wcStep(id, r); },
         { onResult, signal: ac.signal },
@@ -902,7 +2587,7 @@ async function runSingle(my, shapes, title) {
     }
     if (my !== job) return;
     await mod.makeVideos(
-      state.audios[0].file,
+      mainFile,
       frames,
       title,
       (id, r) => { if (my === job) step(id, r); },
@@ -911,7 +2596,7 @@ async function runSingle(my, shapes, title) {
   }
   if (my !== job) return;
   setProgress(1);
-  $("doneTitle").textContent = shapes.length > 1 ? "الفيديوهين جاهزين" : "الفيديو جاهز";
+  $("doneTitle").textContent = shapes.length > 1 ? t("doneTitleBoth") : t("doneTitleSingle");
   showResultCards(cards, shapes);
 }
 
@@ -940,7 +2625,7 @@ function buildQueueCard(item) {
   titleEl.textContent = item.title;
   const badge = document.createElement("span");
   badge.className = "q-badge";
-  badge.textContent = "في الدور";
+  badge.textContent = getLang() === "en" ? "Queued" : "في الدور";
   head.append(titleEl, badge);
 
   const meta = document.createElement("div");
@@ -971,7 +2656,7 @@ function buildQueueCard(item) {
 }
 
 function appendQuickSaveButtons(item, shape, blob, shapes) {
-  const suffix = shapes.length > 1 ? (shape === "landscape" ? " - عرضي" : " - طولي") : "";
+  const suffix = shapes.length > 1 ? (shape === "landscape" ? " - landscape" : " - portrait") : "";
   const fileName = `${safeName(item.title)}${suffix}.mp4`;
   const url = URL.createObjectURL(blob);
   const rec = { shape, blob, fileName, url };
@@ -983,8 +2668,8 @@ function appendQuickSaveButtons(item, shape, blob, shapes) {
   save.href = url;
   save.download = fileName;
   save.textContent = shapes.length > 1
-    ? (shape === "landscape" ? `حفظ العرضي (${fmtSize(blob.size)})` : `حفظ الطولي (${fmtSize(blob.size)})`)
-    : `حفظ (${fmtSize(blob.size)})`;
+    ? `${shape === "landscape" ? t("shapeLandscape") : t("shapePortrait")} (${fmtSize(blob.size)})`
+    : `${t("saveOnPhone")} (${fmtSize(blob.size)})`;
   item.el.actions.append(save);
 
   if (typeof navigator.canShare === "function") {
@@ -993,7 +2678,7 @@ function appendQuickSaveButtons(item, shape, blob, shapes) {
       const share = document.createElement("button");
       share.type = "button";
       share.className = "btn btn-quiet";
-      share.textContent = "مشاركة";
+      share.textContent = t("share");
       share.addEventListener("click", () => navigator.share({ files: [file], title: item.title }).catch(() => {}));
       item.el.actions.append(share);
     }
@@ -1003,7 +2688,9 @@ function appendQuickSaveButtons(item, shape, blob, shapes) {
 
 async function runBatch(my, shapes) {
   const total = state.audios.length;
-  $("workTitle").textContent = `بنعمل ${AR.format(total)} فيديوهات…`;
+  $("workTitle").textContent = getLang() === "en"
+    ? `Creating ${fmtNum(total)} videos…`
+    : `بنعمل ${fmtNum(total)} فيديوهات…`;
   $("steps").hidden = true;
   $("batchStatus").hidden = false;
   $("batchQueue").hidden = false;
@@ -1030,7 +2717,6 @@ async function runBatch(my, shapes) {
     return item;
   });
 
-  // Paint overall progress + status at most once per animation frame.
   let uiQueued = false;
   const paintBatch = () => {
     uiQueued = false;
@@ -1048,11 +2734,15 @@ async function runBatch(my, shapes) {
     statusEl.textContent = "";
     if (activeCount) {
       const l1 = document.createElement("span");
-      l1.textContent = `شغّال دلوقتي على ${AR.format(activeCount)} من ${AR.format(total)}`;
+      l1.textContent = getLang() === "en"
+        ? `Working on ${fmtNum(activeCount)} of ${fmtNum(total)}`
+        : `شغّال دلوقتي على ${fmtNum(activeCount)} من ${fmtNum(total)}`;
       statusEl.append(l1);
     }
     const l2 = document.createElement("span");
-    l2.textContent = `خلص ${AR.format(doneCount)} من ${AR.format(total)}`;
+    l2.textContent = getLang() === "en"
+      ? `Finished ${fmtNum(doneCount)} of ${fmtNum(total)}`
+      : `خلص ${fmtNum(doneCount)} من ${fmtNum(total)}`;
     statusEl.append(l2);
   };
   const schedulePaint = () => {
@@ -1063,7 +2753,6 @@ async function runBatch(my, shapes) {
   };
   paintBatch();
 
-  // Share rendered JPEG frames by shape across the whole batch when there is no text on the image.
   const speakerName = $("name").value.trim();
   const sharedFrameCache = {};
   const getSharedFrames = async (itemShapes) => {
@@ -1079,12 +2768,13 @@ async function runBatch(my, shapes) {
   };
 
   const hasWebCodecs = typeof VideoEncoder !== "undefined";
-  const allM4a = items.every((it) => M4A_EXT.test(it.file.name));
+  const bgExist = Boolean(state.bgAudioFile);
+  const allM4a = !bgExist && items.every((it) => M4A_EXT.test(it.file.name));
   let mod = null;
   if (!hasWebCodecs || !allM4a) {
     mod = await getEngine();
     if (!mod.isLoaded()) {
-      $("batchStatus").textContent = "بنجهّز الأداة أول مرة…";
+      $("batchStatus").textContent = stageLabel("download");
       await mod.load((r) => {
         if (my === job) setProgress(r * 0.08);
       });
@@ -1092,7 +2782,6 @@ async function runBatch(my, shapes) {
     }
   }
 
-  // Parallelism: up to 3 concurrent hardware WebCodecs jobs for M4A, or 2 WASM workers on >= 6 GB RAM.
   const concurrency = hasWebCodecs && allM4a
     ? Math.min(3, items.length)
     : (mod && mod.canRunParallelWorkers() ? Math.min(2, items.length) : 1);
@@ -1105,11 +2794,11 @@ async function runBatch(my, shapes) {
       const item = items[i];
       item.status = "working";
       item.el.li.className = "q-item is-working";
-      item.el.badge.textContent = "شغّال";
+      item.el.badge.textContent = getLang() === "en" ? "Working" : "شغّال";
       item.el.meta.hidden = false;
       item.el.bar.hidden = false;
-      item.el.stageEl.textContent = "بنجهّز الصورة…";
-      item.el.pctEl.textContent = "٠٪";
+      item.el.stageEl.textContent = stageLabel("read");
+      item.el.pctEl.textContent = `${fmtNum(0)}%`;
       schedulePaint();
 
       try {
@@ -1136,8 +2825,8 @@ async function runBatch(my, shapes) {
           item.stages.set(stageId, Math.max(item.stages.get(stageId) ?? 0, r));
           item.progress = calcItemProgress(item.stages, item.shapes);
           const pct = Math.round(item.progress * 100);
-          item.el.stageEl.textContent = STAGE_LABELS[stageId] || "شغّال…";
-          item.el.pctEl.textContent = `${AR.format(pct)}٪`;
+          item.el.stageEl.textContent = stageLabel(stageId);
+          item.el.pctEl.textContent = `${fmtNum(pct)}%`;
           item.el.fill.style.width = `${pct}%`;
           schedulePaint();
         };
@@ -1147,21 +2836,36 @@ async function runBatch(my, shapes) {
           appendQuickSaveButtons(item, shape, blob, item.shapes);
         };
 
+        let itemAudioFile = item.file;
+        if (bgExist) {
+          mod = mod || (await getEngine());
+          if (!mod.isLoaded()) await mod.load();
+          const mixed = await mod.prepareStudioAudio({
+            mainFile: item.file,
+            origVolume: state.origVolume / 100,
+            bgFile: state.bgAudioFile,
+            bgVolume: state.bgVolume / 100,
+            bgLoop: state.bgLoop,
+            bgFadeOut: state.bgFadeOut,
+            onStage,
+          });
+          if (my !== job) return;
+          itemAudioFile = new File([mixed.bytes], "mixed.m4a", { type: "audio/mp4" });
+        }
+
         let usedWebCodecs = false;
-        if (hasWebCodecs && M4A_EXT.test(item.file.name)) {
+        if (hasWebCodecs && M4A_EXT.test(itemAudioFile.name)) {
           const ac = new AbortController();
           activeAborts.add(ac);
           try {
             const { tryMakeVideosWebCodecs } = await getWebCodecs();
-            const wcOut = await tryMakeVideosWebCodecs(item.file, frames, onStage, {
+            const wcOut = await tryMakeVideosWebCodecs(itemAudioFile, frames, onStage, {
               onResult: onItemResult,
               signal: ac.signal,
             });
             usedWebCodecs = !!wcOut;
           } catch (wcErr) {
             if (my !== job || ac.signal.aborted) return;
-            console.warn("[webcodecs] batch item falling back to ffmpeg.wasm:", wcErr);
-            // Reset any partial buttons from a failed WebCodecs attempt before FFmpeg fallback.
             item.outputs.length = 0;
             item.el.actions.textContent = "";
             item.el.actions.hidden = true;
@@ -1176,9 +2880,8 @@ async function runBatch(my, shapes) {
           mod = mod || (await getEngine());
           if (!mod.isLoaded()) await mod.load();
           if (my !== job) return;
-          await mod.makeVideos(item.file, frames, item.title, onStage, {
+          await mod.makeVideos(itemAudioFile, frames, item.title, onStage, {
             onResult: onItemResult,
-            // Avoid spawning extra workers inside a parallel batch.
             allowParallelSubtasks: concurrency === 1,
           });
         }
@@ -1187,7 +2890,7 @@ async function runBatch(my, shapes) {
         item.status = "done";
         item.progress = 1;
         item.el.li.className = "q-item is-done";
-        item.el.badge.textContent = "جاهز";
+        item.el.badge.textContent = getLang() === "en" ? "Ready" : "جاهز";
         item.el.meta.hidden = true;
         item.el.bar.hidden = true;
         schedulePaint();
@@ -1198,7 +2901,7 @@ async function runBatch(my, shapes) {
         item.progress = 1;
         item.error = errorMessage(err);
         item.el.li.className = "q-item is-error";
-        item.el.badge.textContent = "ماتعملش";
+        item.el.badge.textContent = getLang() === "en" ? "Failed" : "ماتعملش";
         item.el.meta.hidden = true;
         item.el.bar.hidden = true;
         item.el.errEl.textContent = item.error;
@@ -1218,7 +2921,6 @@ async function runBatch(my, shapes) {
     return;
   }
 
-  // Build final Done screen with full video preview cards + "Save All" button.
   const box = $("results");
   box.textContent = "";
   const allDownloads = [];
@@ -1231,14 +2933,16 @@ async function runBatch(my, shapes) {
       }));
     }
   }
-  $("doneTitle").textContent = succeeded.length === total
-    ? `جاهز ${AR.format(succeeded.length)} فيديوهات`
-    : `خلص ${AR.format(succeeded.length)} من ${AR.format(total)}`;
+  $("doneTitle").textContent = getLang() === "en"
+    ? `${fmtNum(succeeded.length)} videos ready`
+    : (succeeded.length === total
+      ? `جاهز ${fmtNum(succeeded.length)} فيديوهات`
+      : `خلص ${fmtNum(succeeded.length)} من ${fmtNum(total)}`);
 
   const saveAll = $("saveAllBtn");
   if (allDownloads.length > 1) {
     saveAll.hidden = false;
-    saveAll.textContent = `حفظ كل الفيديوهات (${AR.format(allDownloads.length)})`;
+    saveAll.textContent = `${t("saveAll")} (${fmtNum(allDownloads.length)})`;
     saveAll.onclick = () => triggerBatchDownload(allDownloads);
   } else {
     saveAll.hidden = true;
@@ -1270,7 +2974,7 @@ $("cancelBtn").addEventListener("click", () => {
   keepAwake(false);
   clearResults();
   show("formView");
-  hint("اتلغى. تقدر تبدأ تاني وقت ما تحب.");
+  hint(getLang() === "en" ? "Cancelled. You can start again anytime." : "اتلغى. تقدر تبدأ تاني وقت ما تحب.");
 });
 
 function showError(err) {
@@ -1280,7 +2984,6 @@ function showError(err) {
 }
 $("retryBtn").addEventListener("click", () => show("formView"));
 
-// Finished videos can be 100+ MB each; let them go before the next one is made.
 function clearResults() {
   for (const box of [$("results"), $("workResults")]) {
     for (const v of box.querySelectorAll("video")) { v.removeAttribute("src"); v.load(); }
@@ -1293,7 +2996,7 @@ function clearResults() {
 }
 
 function buildResultCard(s, blob, shapes, title, { existingUrl = null, showTitle = false } = {}) {
-  const suffix = shapes.length > 1 ? (s === "landscape" ? " - عرضي" : " - طولي") : "";
+  const suffix = shapes.length > 1 ? (s === "landscape" ? " - landscape" : " - portrait") : "";
   const fileName = `${safeName(title)}${suffix}.mp4`;
   const url = existingUrl || URL.createObjectURL(blob);
   if (!existingUrl) state.results.push({ url, fileName });
@@ -1303,10 +3006,10 @@ function buildResultCard(s, blob, shapes, title, { existingUrl = null, showTitle
   const h = document.createElement("h3");
   const size = document.createElement("small");
   size.textContent = ` (${fmtSize(blob.size)})`;
-  const shapeLabel = s === "landscape" ? "عرضي" : "طولي";
+  const shapeLabel = s === "landscape" ? t("shapeLandscape") : (s === "portrait" ? t("shapePortrait") : t("shapeOriginal"));
   const heading = showTitle
     ? (shapes.length > 1 ? `${title} — ${shapeLabel}` : title)
-    : (s === "landscape" ? "الفيديو العرضي" : "الفيديو الطولي");
+    : `${title} · ${shapeLabel}`;
   h.append(heading, size);
   const v = document.createElement("video");
   v.src = url;
@@ -1319,7 +3022,7 @@ function buildResultCard(s, blob, shapes, title, { existingUrl = null, showTitle
   save.className = "btn btn-primary";
   save.href = url;
   save.download = fileName;
-  save.textContent = "حفظ على الموبايل";
+  save.textContent = t("saveOnPhone");
   actions.append(save);
   if (typeof navigator.canShare === "function") {
     const file = new File([blob], fileName, { type: "video/mp4" });
@@ -1327,7 +3030,7 @@ function buildResultCard(s, blob, shapes, title, { existingUrl = null, showTitle
       const share = document.createElement("button");
       share.type = "button";
       share.className = "btn btn-quiet";
-      share.textContent = "مشاركة";
+      share.textContent = t("share");
       share.addEventListener("click", () => navigator.share({ files: [file], title }).catch(() => {}));
       actions.append(share);
     }
@@ -1349,14 +3052,21 @@ function showResultCards(cards, shapes) {
 
 $("newBtn").addEventListener("click", () => {
   clearResults();
+  pausePreview();
   state.audios = [];
   state.audio = null;
   state.audioDuration = 0;
+  state.videoFile = null;
+  state.videoDuration = 0;
+  state.timeline = null;
+  state.playTime = 0;
   $("title").value = "";
   renderAudioState();
+  renderVideoState();
+  renderTimelineUi();
+  renderBgAudioState();
   show("formView");
 });
-
 
 /* ---------- PWA install prompt ---------- */
 let deferredInstall = null;
@@ -1397,7 +3107,6 @@ function setupInstallPrompt() {
     card.hidden = true;
   });
 
-  // iOS Safari has no beforeinstallprompt; show a quiet one-line Add to Home Screen guide.
   const isIos = /iphone|ipad|ipod/i.test(navigator.userAgent) && !window.MSStream;
   if (isIos) {
     btn.hidden = true;
@@ -1409,8 +3118,17 @@ setupInstallPrompt();
 
 /* ---------- start ---------- */
 async function init() {
+  setLang(getLang());
   syncRadios();
+  buildStyleCards();
+  buildHighlightSwatches();
+  syncPosPresetChips();
+  renderCaptionPill();
+  renderCueList();
+  renderBgAudioState();
+  syncSourceMode();
   paintTheme();
+
   try {
     const blob = await idb.get("lastImage");
     if (blob) setImage(blob, await decodeImage(blob), (await idb.get("lastCrop")) || null);
@@ -1418,13 +3136,23 @@ async function init() {
   } catch {
     setImage(null, null, null);
   }
-  // A recording or a picture shared from another app (Android share sheet).
+
+  // Handle shared audio / image / video from Android Share Target
   if (new URLSearchParams(location.search).has("shared") && "caches" in window) {
     try {
       const cache = await caches.open("dv-share");
+      const vidRes = await cache.match("shared-video");
+      if (vidRes) {
+        const name = decodeURIComponent(vidRes.headers.get("x-name") || "video.mp4");
+        const blob = await vidRes.blob();
+        state.sourceMode = "video";
+        syncSourceMode();
+        await setVideoFile(new File([blob], name, { type: blob.type || "video/mp4" }));
+        await cache.delete("shared-video");
+      }
       const res = await cache.match("shared-audio");
       if (res) {
-        const name = decodeURIComponent(res.headers.get("x-name") || "تسجيل");
+        const name = decodeURIComponent(res.headers.get("x-name") || "recording");
         const blob = await res.blob();
         await setAudios([new File([blob], name, { type: blob.type })]);
         await cache.delete("shared-audio");
@@ -1438,10 +3166,9 @@ async function init() {
     } catch {}
     history.replaceState(null, "", location.pathname);
   }
-  // Offline support. Skipped on the local dev server so edits show up at once.
+
   const dev = location.hostname === "127.0.0.1" || location.hostname === "localhost";
   if ("serviceWorker" in navigator && !dev) navigator.serviceWorker.register("sw.js").catch(() => {});
-  // Compile already-cached WASM on idle (uses zero mobile data on first visit).
   const idle = window.requestIdleCallback || ((fn) => setTimeout(fn, 800));
   idle(() => warmEngine({ onlyIfCached: true }));
 }

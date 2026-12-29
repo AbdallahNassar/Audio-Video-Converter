@@ -180,13 +180,14 @@ export function parseProbe(log) {
   const d = /Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(log);
   const duration = d ? +d[1] * 3600 + +d[2] * 60 + +d[3] : 0;
   const a = /Stream #\d+:\d+[^:]*: Audio: ([^\n]+)/.exec(log);
+  const v = /Stream #\d+:\d+[^:]*: Video: ([^\n]+)/.exec(log);
   const audioLine = a ? a[1] : "";
   const container = (/Input #0, ([^,]+)/.exec(log) || [])[1] || "";
   const sr = /\b(\d+)\s*Hz\b/.exec(audioLine);
   const sampleRate = sr ? Number(sr[1]) : 0;
   const isAacLc = /^aac \(LC\)/.test(audioLine);
   const mono = /\bmono\b/.test(audioLine);
-  return { duration, audioLine, container, sampleRate, isAacLc, mono, hasAudio: !!a };
+  return { duration, audioLine, container, sampleRate, isAacLc, mono, hasAudio: !!a, hasVideo: !!v };
 }
 
 
@@ -453,6 +454,281 @@ export async function makeVideos(audio, frames, title, onStage, { onResult, allo
     return out;
   } finally {
     for (const p of cleanup) await inst.deleteFile(p).catch(() => {});
+    await inst.unmount(inDir).catch(() => {});
+    await inst.deleteDir(inDir).catch(() => {});
+    await inst.deleteDir(work).catch(() => {});
+    releaseWorker(inst);
+  }
+}
+
+/**
+ * Extract lightweight speech audio (16kHz mono MP3/AAC) from any audio or video file,
+ * optionally applying timeline cut segments so AI captions match the edited timeline.
+ */
+export async function extractSpeechAudio(mediaFile, segments = null) {
+  const inst = await acquireWorker();
+  const job = `ai_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const inDir = `/in_${job}`;
+  const work = `/w_${job}`;
+  await inst.createDir(work);
+  const staged = await stageAudio(inst, mediaFile, work, inDir, null);
+  const outPath = `${work}/speech.m4a`;
+  try {
+    const segs = Array.isArray(segments) && segments.length ? segments : null;
+    let args;
+    if (segs && (segs.length > 1 || segs[0].srcStart > 0.05)) {
+      const filters = segs.map((s, i) =>
+        `[0:a]atrim=start=${s.srcStart.toFixed(3)}:end=${s.srcEnd.toFixed(3)},asetpts=PTS-STARTPTS[a${i}]`
+      );
+      const concatIn = segs.map((_, i) => `[a${i}]`).join("");
+      const fc = `${filters.join(";")};${concatIn}concat=n=${segs.length}:v=0:a=1[aout]`;
+      args = [
+        "-hide_banner", "-loglevel", "warning",
+        "-i", staged.path,
+        "-filter_complex", fc,
+        "-map", "[aout]",
+        "-vn", "-ac", "1", "-ar", "16000", "-c:a", "aac", "-aac_coder", "fast", "-b:a", "48k",
+        outPath,
+      ];
+    } else {
+      args = [
+        "-hide_banner", "-loglevel", "warning",
+        "-i", staged.path,
+        "-vn", "-map", "0:a:0",
+        "-ac", "1", "-ar", "16000", "-c:a", "aac", "-aac_coder", "fast", "-b:a", "48k",
+        outPath,
+      ];
+    }
+    const r = await run(inst, args);
+    if (r.code !== 0) throw new EngineError("audio-failed", r.log);
+    const bytes = await inst.readFile(outPath);
+    return new File([bytes], "speech.m4a", { type: "audio/mp4" });
+  } finally {
+    await inst.deleteFile(outPath).catch(() => {});
+    if (staged.memPath) await inst.deleteFile(staged.memPath).catch(() => {});
+    await inst.unmount(inDir).catch(() => {});
+    await inst.deleteDir(inDir).catch(() => {});
+    await inst.deleteDir(work).catch(() => {});
+    releaseWorker(inst);
+  }
+}
+
+/**
+ * Prepare a clean AAC-LC (.m4a) audio track supporting:
+ * - Non-destructive timeline segments (trim, split, delete middle) with jump or smooth fade transitions
+ * - Original voice volume control (0..1.5)
+ * - Optional background audio track with volume control, automatic loop/extend when shorter, and 2s fade-out
+ * Returns { bytes: Uint8Array, duration: number }.
+ */
+export async function prepareStudioAudio({
+  mainFile,
+  segments = null,
+  transition = "fade",
+  fadeSec = 0.32,
+  origVolume = 1,
+  bgFile = null,
+  bgVolume = 0.2,
+  bgLoop = true,
+  bgFadeOut = true,
+  targetDuration = 0,
+  onStage = null,
+}) {
+  const inst = await acquireWorker();
+  const job = `mix_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const inDir1 = `/in1_${job}`;
+  const inDir2 = `/in2_${job}`;
+  const work = `/w_${job}`;
+  await inst.createDir(work);
+  const cleanup = [];
+  let stagedMain = null;
+  let stagedBg = null;
+
+  try {
+    stagedMain = await stageAudio(inst, mainFile, work, inDir1, null);
+    if (stagedMain.memPath) cleanup.push(stagedMain.memPath);
+
+    onStage?.("read", 0);
+    let probe = parseProbe((await run(inst, ["-hide_banner", "-i", stagedMain.path], { probe: true })).log);
+    if ((!probe.duration && !probe.hasAudio && !probe.hasVideo) && stagedMain.mounted && mainFile.size <= 150 * 1024 * 1024) {
+      const bytes = new Uint8Array(await mainFile.arrayBuffer());
+      const memPath = `${work}/in${fileExt(mainFile)}`;
+      await inst.writeFile(memPath, bytes);
+      stagedMain = { path: memPath, mounted: false, memPath, bytes };
+      cleanup.push(memPath);
+      probe = parseProbe((await run(inst, ["-hide_banner", "-i", stagedMain.path], { probe: true })).log);
+    }
+    const srcDur = probe.duration || targetDuration;
+    if (!srcDur) throw new EngineError("not-audio", probe.audioLine);
+    onStage?.("read", 1);
+
+    const segs = Array.isArray(segments) && segments.length
+      ? segments
+      : [{ srcStart: 0, srcEnd: srcDur }];
+    const editedDur = segs.reduce((acc, s) => acc + Math.max(0, s.srcEnd - s.srcStart), 0);
+    const outDur = Math.max(0.2, editedDur || targetDuration || srcDur);
+
+    const useOrig = probe.hasAudio && origVolume > 0.001;
+    const useBg = Boolean(bgFile) && bgVolume > 0.001;
+
+    if (useBg) {
+      stagedBg = await stageAudio(inst, bgFile, work, inDir2, null);
+      if (stagedBg.memPath) cleanup.push(stagedBg.memPath);
+    }
+
+    const outPath = `${work}/studio_audio.m4a`;
+    cleanup.push(outPath);
+
+    onStage?.("audio", 0);
+
+    // Case 1: Neither original audio nor background audio -> generate clean silent AAC track of edited duration
+    if (!useOrig && !useBg) {
+      const r = await run(inst, [
+        "-hide_banner", "-loglevel", "warning", "-stats",
+        "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
+        "-t", outDur.toFixed(3),
+        "-c:a", "aac", "-aac_coder", "fast", "-b:a", "96k",
+        outPath,
+      ], { duration: outDur, onTime: (x) => onStage?.("audio", x) });
+      if (r.code !== 0) throw new EngineError("audio-failed", r.log);
+      const bytes = await inst.readFile(outPath);
+      onStage?.("audio", 1);
+      return { bytes, duration: outDur };
+    }
+
+    const inputs = [];
+    const filters = [];
+    let origInputIdx = -1;
+    let bgInputIdx = -1;
+
+    if (useOrig) {
+      origInputIdx = 0;
+      inputs.push("-i", stagedMain.path);
+    }
+    if (useBg) {
+      bgInputIdx = useOrig ? 1 : 0;
+      if (bgLoop) inputs.push("-stream_loop", "-1");
+      inputs.push("-i", stagedBg.path);
+    }
+
+    // Build original audio filter chain (segments + cut fades + volume)
+    if (useOrig) {
+      const cutFade = transition === "fade" ? Math.max(0.08, fadeSec * 0.5) : 0.015;
+      const segLabels = [];
+      segs.forEach((s, idx) => {
+        const dur = Math.max(0.05, s.srcEnd - s.srcStart);
+        const f = Math.min(cutFade, dur * 0.35);
+        const chain = [
+          `atrim=start=${s.srcStart.toFixed(3)}:end=${s.srcEnd.toFixed(3)}`,
+          "asetpts=PTS-STARTPTS",
+        ];
+        if (idx > 0 && f >= 0.01) chain.push(`afade=t=in:st=0:d=${f.toFixed(3)}`);
+        if (idx < segs.length - 1 && f >= 0.01) chain.push(`afade=t=out:st=${Math.max(0, dur - f).toFixed(3)}:d=${f.toFixed(3)}`);
+        const lbl = `[os${idx}]`;
+        filters.push(`[${origInputIdx}:a]${chain.join(",")}${lbl}`);
+        segLabels.push(lbl);
+      });
+      if (segLabels.length > 1) {
+        filters.push(`${segLabels.join("")}concat=n=${segLabels.length}:v=0:a=1[ocat]`);
+        filters.push(`[ocat]aformat=sample_rates=44100:channel_layouts=stereo,volume=${origVolume.toFixed(3)}[aorig]`);
+      } else {
+        filters.push(`[os0]aformat=sample_rates=44100:channel_layouts=stereo,volume=${origVolume.toFixed(3)}[aorig]`);
+      }
+    }
+
+    // Build background audio filter chain (trim to outDur + volume + optional 2s fade-out)
+    if (useBg) {
+      const bgChain = [
+        `atrim=start=0:end=${outDur.toFixed(3)}`,
+        "asetpts=PTS-STARTPTS",
+        "aformat=sample_rates=44100:channel_layouts=stereo",
+        `volume=${bgVolume.toFixed(3)}`,
+      ];
+      if (bgFadeOut && outDur > 2.6) {
+        const fadeStart = Math.max(0, outDur - 2.0);
+        bgChain.push(`afade=t=out:st=${fadeStart.toFixed(3)}:d=2.0`);
+      }
+      filters.push(`[${bgInputIdx}:a]${bgChain.join(",")}[abg]`);
+    }
+
+    let finalMap;
+    if (useOrig && useBg) {
+      // normalize=0 preserves exact user volume sliders instead of halving both tracks
+      filters.push("[aorig][abg]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]");
+      finalMap = "[aout]";
+    } else if (useOrig) {
+      finalMap = "[aorig]";
+    } else {
+      finalMap = "[abg]";
+    }
+
+    const runMix = (fc) => run(inst, [
+      "-hide_banner", "-loglevel", "warning", "-stats",
+      ...inputs,
+      "-filter_complex", fc,
+      "-map", finalMap,
+      "-vn",
+      "-t", outDur.toFixed(3),
+      "-c:a", "aac", "-aac_coder", "fast",
+      "-b:a", "128k", "-ac", "2", "-ar", "44100",
+      outPath,
+    ], { duration: outDur, onTime: (x) => onStage?.("audio", x) });
+
+    let r = await runMix(filters.join(";"));
+    // Fallback if an older FFmpeg build rejects normalize=0 on amix
+    if (r.code !== 0 && useOrig && useBg) {
+      const fallbackFc = filters.join(";").replace(":normalize=0", ",volume=2.0");
+      r = await runMix(fallbackFc);
+    }
+    if (r.code !== 0) throw new EngineError("audio-failed", r.log);
+
+    const bytes = await inst.readFile(outPath);
+    onStage?.("audio", 1);
+    return { bytes, duration: outDur };
+  } finally {
+    for (const p of cleanup) await inst.deleteFile(p).catch(() => {});
+    await inst.unmount(inDir1).catch(() => {});
+    await inst.deleteDir(inDir1).catch(() => {});
+    await inst.unmount(inDir2).catch(() => {});
+    await inst.deleteDir(inDir2).catch(() => {});
+    await inst.deleteDir(work).catch(() => {});
+    releaseWorker(inst);
+  }
+}
+
+/**
+ * Fast stream-copy mux: keep original video stream untouched while replacing audio
+ * with newly prepared/mixed AAC-LC bytes (used when video has background audio only, no cuts/captions).
+ */
+export async function muxVideoWithAudio(videoFile, m4aBytes, title, duration, onStage) {
+  const inst = await acquireWorker();
+  const job = `vmux_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const inDir = `/in_${job}`;
+  const work = `/w_${job}`;
+  await inst.createDir(work);
+  const staged = await stageAudio(inst, videoFile, work, inDir, null);
+  const aPath = `${work}/mixed.m4a`;
+  const outPath = `${work}/out.mp4`;
+  try {
+    await inst.writeFile(aPath, m4aBytes);
+    onStage?.("mux-original", 0);
+    const r = await run(inst, [
+      "-hide_banner", "-loglevel", "warning", "-stats",
+      "-i", staged.path,
+      "-i", aPath,
+      "-map", "0:v:0", "-map", "1:a:0",
+      "-c:v", "copy", "-c:a", "copy",
+      "-shortest",
+      "-metadata", `title=${title || ""}`,
+      outPath,
+    ], { duration, onTime: (x) => onStage?.("mux-original", x) });
+    if (r.code !== 0) throw new EngineError("mux-failed", r.log);
+    const data = await inst.readFile(outPath);
+    onStage?.("mux-original", 1);
+    return new Blob([data], { type: "video/mp4" });
+  } finally {
+    await inst.deleteFile(outPath).catch(() => {});
+    await inst.deleteFile(aPath).catch(() => {});
+    if (staged.memPath) await inst.deleteFile(staged.memPath).catch(() => {});
     await inst.unmount(inDir).catch(() => {});
     await inst.deleteDir(inDir).catch(() => {});
     await inst.deleteDir(work).catch(() => {});

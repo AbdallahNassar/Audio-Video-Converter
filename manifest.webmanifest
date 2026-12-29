@@ -1,7 +1,7 @@
 {
-  "name": "فيديو الدرس",
-  "short_name": "فيديو الدرس",
-  "description": "حوّل تسجيل الدرس لفيديو ينفع لكل المنصات.",
+  "name": "صانع الفيديو — Video Creator",
+  "short_name": "صانع الفيديو",
+  "description": "اصنع فيديوهات احترافية بكابشنز تلقائية بالـ AI، قص وتقطيع، وصوت خلفي على جهازك.",
   "lang": "ar",
   "dir": "rtl",
   "start_url": "./",
@@ -21,7 +21,8 @@
     "params": {
       "files": [
         { "name": "audio", "accept": ["audio/*", ".m4a", ".mp3", ".ogg", ".opus", ".amr", ".wav", ".aac", ".3gp"] },
-        { "name": "image", "accept": ["image/*"] }
+        { "name": "image", "accept": ["image/*"] },
+        { "name": "video", "accept": ["video/*", ".mp4", ".mov", ".webm"] }
       ]
     }
   }
