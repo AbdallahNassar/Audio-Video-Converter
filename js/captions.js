@@ -155,6 +155,7 @@ export const SAMPLE_CUES = [
     end: 3.2,
     ar: "أَلَا بِذِكْرِ اللَّهِ تَطْمَئِنُّ الْقُلُوبُ",
     en: "Unquestionably, by the remembrance of Allah hearts are assured",
+    sample: true,
   },
   {
     id: "sample-2",
@@ -162,6 +163,7 @@ export const SAMPLE_CUES = [
     end: 6.4,
     ar: "فَاذْكُرُونِي أَذْكُرْكُمْ وَاشْكُرُوا لِي",
     en: "So remember Me; I will remember you, and be grateful to Me",
+    sample: true,
   },
   {
     id: "sample-3",
@@ -169,8 +171,17 @@ export const SAMPLE_CUES = [
     end: 10.0,
     ar: "إِنَّ مَعَ الْعُسْرِ يُسْرًا",
     en: "Indeed, with hardship comes ease",
+    sample: true,
   },
 ].map(ensureWordTimings);
+
+export function makeSampleCues() {
+  return SAMPLE_CUES.map((c) => ensureWordTimings({ ...c, id: makeCueId(), sample: true }));
+}
+
+export function hasSampleCues(cues) {
+  return Array.isArray(cues) && cues.some((c) => Boolean(c && c.sample));
+}
 
 let captionFontsReady = null;
 export function ensureCaptionFonts() {
@@ -264,6 +275,7 @@ export function ensureWordTimings(cue) {
     en,
     words,
     enWords,
+    ...(cue.sample ? { sample: true } : {}),
   };
 }
 

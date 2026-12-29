@@ -172,7 +172,7 @@ export async function renderStillWithCaptions({
   const totalDur = Math.max(0.2, duration || (timeline ? editedDuration(timeline) : 0));
   const totalFrames = Math.max(1, Math.ceil(totalDur * fps));
 
-  const config = await pickH264Config(w, h, fps, 2_800_000);
+  const config = await pickH264Config(w, h, fps, 1_200_000);
   if (!config) throw new Error("h264-unsupported");
 
   // Parse AAC upfront so we know exact channels/sampleRate for the muxer
@@ -214,7 +214,7 @@ export async function renderStillWithCaptions({
   try {
     encoder.configure(config);
     let lastKey = "";
-    const keyframeEvery = fps * 4;
+    const keyframeEvery = fps * 10;
 
     for (let i = 0; i < totalFrames; i++) {
       if (signal?.aborted) throw new Error("cancelled");
@@ -354,7 +354,7 @@ export async function renderEditedVideo({
     try {
       encoder.configure(config);
       const keyframeEvery = fps * 2;
-      const fitMode = shape === "original" ? "cover" : "cover";
+      const fitMode = "cover";
 
       for (let i = 0; i < totalFrames; i++) {
         if (signal?.aborted) throw new Error("cancelled");

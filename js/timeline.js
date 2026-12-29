@@ -196,34 +196,81 @@ export function updateSegmentBounds(tl, index, newSrcStart, newSrcEnd) {
   return true;
 }
 
+function cloneCue(c) {
+  return {
+    ...c,
+    words: Array.isArray(c.words) ? c.words.map((w) => ({ ...w })) : c.words,
+    enWords: Array.isArray(c.enWords) ? c.enWords.map((w) => ({ ...w })) : c.enWords,
+  };
+}
+
+function shiftCue(c, delta) {
+  return {
+    ...c,
+    start: +(c.start + delta).toFixed(3),
+    end: +(c.end + delta).toFixed(3),
+    words: Array.isArray(c.words)
+      ? c.words.map((w) => ({ ...w, start: +(w.start + delta).toFixed(3), end: +(w.end + delta).toFixed(3) }))
+      : c.words,
+    enWords: Array.isArray(c.enWords)
+      ? c.enWords.map((w) => ({ ...w, start: +(w.start + delta).toFixed(3), end: +(w.end + delta).toFixed(3) }))
+      : c.enWords,
+  };
+}
+
 /**
- * Remap existing captions when an edited time window [cutStart, cutEnd] is removed:
- * - Cues fully inside the deleted range are dropped.
- * - Cues overlapping the cut are clipped cleanly.
- * - Cues after cutEnd shift earlier by (cutEnd - cutStart).
+ * Push an entry onto an immutable caption undo log capped at `maxLen` (aligned with tl.history).
  */
-export function remapCuesAfterCut(cues, cutStart, cutEnd, ensureWordsFn) {
-  if (!Array.isArray(cues) || !cues.length || cutEnd <= cutStart) return cues;
+export function pushCaptionLog(log, entry, maxLen = 25) {
+  const next = Array.isArray(log) ? log.slice() : [];
+  next.push(entry);
+  while (next.length > maxLen) next.shift();
+  return next;
+}
+
+/**
+ * Neutralise logged caption originals/snapshots after a wholesale caption replace
+ * (AI generate, SRT/JSON import, paste, load sample, clear all) while keeping log length
+ * aligned with timeline history: snapshot -> {kind:"none"}, cut -> originals: [].
+ */
+export function neutralizeCaptionLog(log) {
+  if (!Array.isArray(log)) return [];
+  return log.map((entry) => {
+    if (!entry || entry.kind === "none" || entry.kind === "snapshot") {
+      return { kind: "none" };
+    }
+    if (entry.kind === "cut") {
+      return { kind: "cut", cutStart: entry.cutStart, cutEnd: entry.cutEnd, originals: [] };
+    }
+    return { kind: "none" };
+  });
+}
+
+/**
+ * Pure cut application for captions:
+ * - Drops cues fully inside [cutStart, cutEnd]
+ * - Clips overlapping cues
+ * - Shifts cues after cutEnd earlier by (cutEnd - cutStart)
+ * Returns { cues, entry } where entry records dropped/clipped originals for lossless undo.
+ */
+export function applyCutToCues(cues, cutStart, cutEnd, ensureWordsFn) {
+  const list = Array.isArray(cues) ? cues : [];
+  if (cutEnd <= cutStart) {
+    return {
+      cues: list.map(cloneCue),
+      entry: { kind: "cut", cutStart, cutEnd, originals: [] },
+    };
+  }
   const delta = cutEnd - cutStart;
   const next = [];
-  for (const c of cues) {
+  const originals = [];
+  for (const c of list) {
     if (c.end <= cutStart) {
-      next.push(c);
+      next.push(cloneCue(c));
     } else if (c.start >= cutEnd) {
-      const shifted = {
-        ...c,
-        start: +(c.start - delta).toFixed(3),
-        end: +(c.end - delta).toFixed(3),
-        words: Array.isArray(c.words)
-          ? c.words.map((w) => ({ ...w, start: +(w.start - delta).toFixed(3), end: +(w.end - delta).toFixed(3) }))
-          : undefined,
-        enWords: Array.isArray(c.enWords)
-          ? c.enWords.map((w) => ({ ...w, start: +(w.start - delta).toFixed(3), end: +(w.end - delta).toFixed(3) }))
-          : undefined,
-      };
-      next.push(shifted);
+      next.push(shiftCue(c, -delta));
     } else {
-      // Partially overlaps the cut
+      originals.push(cloneCue(c));
       const newStart = c.start < cutStart ? c.start : cutStart;
       const newEnd = c.end > cutEnd ? c.end - delta : cutStart;
       if (newEnd - newStart >= 0.25) {
@@ -232,5 +279,101 @@ export function remapCuesAfterCut(cues, cutStart, cutEnd, ensureWordsFn) {
       }
     }
   }
-  return next;
+  return {
+    cues: next,
+    entry: { kind: "cut", cutStart, cutEnd, originals },
+  };
+}
+
+/**
+ * Undo a single caption log entry on `cues`:
+ * - {kind:"none"}: returns copy of cues unchanged
+ * - {kind:"snapshot", cues}: restores saved snapshot
+ * - {kind:"cut", cutStart, cutEnd, originals}: shifts current cues with start >= cutStart
+ *   later by (cutEnd - cutStart), then restores originals by id while preserving any edited ar/en text.
+ */
+export function undoCaptionEntry(cues, entry, ensureWordsFn) {
+  const list = Array.isArray(cues) ? cues : [];
+  if (!entry || entry.kind === "none") return list.map(cloneCue);
+  if (entry.kind === "snapshot") {
+    return Array.isArray(entry.cues) ? entry.cues.map(cloneCue) : [];
+  }
+  if (entry.kind !== "cut") return list.map(cloneCue);
+
+  const delta = entry.cutEnd - entry.cutStart;
+  const originals = Array.isArray(entry.originals) ? entry.originals : [];
+  const currentById = new Map(list.map((c) => [c.id, c]));
+  const origIds = new Set(originals.map((o) => o.id));
+
+  const restored = [];
+  for (const c of list) {
+    if (origIds.has(c.id)) continue;
+    if (c.start >= entry.cutStart) restored.push(shiftCue(c, delta));
+    else restored.push(cloneCue(c));
+  }
+
+  for (const orig of originals) {
+    const cur = currentById.get(orig.id);
+    if (cur && (cur.ar !== orig.ar || cur.en !== orig.en || Boolean(cur.sample) !== Boolean(orig.sample))) {
+      const merged = {
+        ...orig,
+        ar: cur.ar,
+        en: cur.en,
+        ...(cur.sample ? { sample: true } : { sample: false }),
+        words: null,
+        enWords: null,
+      };
+      if (!merged.sample) delete merged.sample;
+      restored.push(ensureWordsFn ? ensureWordsFn(merged) : merged);
+    } else {
+      restored.push(cloneCue(orig));
+    }
+  }
+
+  return restored.sort((a, b) => a.start - b.start);
+}
+
+/**
+ * Pop the last entry from `log` and undo it against `cues`.
+ */
+export function undoCuesWithLog(cues, log, ensureWordsFn) {
+  const nextLog = Array.isArray(log) ? log.slice() : [];
+  if (!nextLog.length) {
+    return { cues: Array.isArray(cues) ? cues.map(cloneCue) : [], log: nextLog };
+  }
+  const entry = nextLog.pop();
+  return {
+    cues: undoCaptionEntry(cues, entry, ensureWordsFn),
+    log: nextLog,
+  };
+}
+
+/**
+ * Reset captions to unedited timeline positions by unwinding logged entries in reverse
+ * on a copy (stopping at the most recent reset snapshot if any), then logging a snapshot
+ * of the pre-reset cues so Undo of Reset restores them cleanly.
+ */
+export function resetCuesWithLog(cues, log, ensureWordsFn, maxLen = 25) {
+  const preReset = Array.isArray(cues) ? cues.map(cloneCue) : [];
+  const srcLog = Array.isArray(log) ? log : [];
+  let unwound = preReset.map(cloneCue);
+  for (let i = srcLog.length - 1; i >= 0; i--) {
+    const entry = srcLog[i];
+    if (!entry) continue;
+    if (entry.kind === "snapshot") break;
+    unwound = undoCaptionEntry(unwound, entry, ensureWordsFn);
+  }
+  const nextLog = pushCaptionLog(srcLog, { kind: "snapshot", cues: preReset }, maxLen);
+  return { cues: unwound, log: nextLog };
+}
+
+/**
+ * Remap existing captions when an edited time window [cutStart, cutEnd] is removed:
+ * - Cues fully inside the deleted range are dropped.
+ * - Cues overlapping the cut are clipped cleanly.
+ * - Cues after cutEnd shift earlier by (cutEnd - cutStart).
+ */
+export function remapCuesAfterCut(cues, cutStart, cutEnd, ensureWordsFn) {
+  if (!Array.isArray(cues) || !cues.length || cutEnd <= cutStart) return cues;
+  return applyCutToCues(cues, cutStart, cutEnd, ensureWordsFn).cues;
 }

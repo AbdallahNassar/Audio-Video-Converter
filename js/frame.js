@@ -243,6 +243,19 @@ function wrap(ctx, text, maxW, maxLines) {
 const clamp = (v, lo, hi) => (lo > hi ? (lo + hi) / 2 : Math.min(hi, Math.max(lo, v)));
 
 /**
+ * Resolve title/speaker block position so it does not overlap active captions.
+ * If the user already positioned the title manually (`savedPos`), respect it.
+ * Otherwise, when captions are active and NOT in the top area, place the title near the top.
+ */
+export function resolveTitlePos(shape, savedPos, captionsActive, captionPos) {
+  if (savedPos) return savedPos;
+  if (!captionsActive) return null;
+  const capY = captionPos && Number.isFinite(captionPos.y) ? captionPos.y : 0.78;
+  if (capY < 0.42) return null;
+  return { x: 0.5, y: shape === "portrait" ? 0.22 : 0.14 };
+}
+
+/**
  * Where the title + name block sits. `o.pos` is the block center as a
  * fraction of the picture ({x, y} in 0..1); without it the block sits low.
  */

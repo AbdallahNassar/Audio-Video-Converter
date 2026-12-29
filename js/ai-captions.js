@@ -1,16 +1,28 @@
 // Direct browser AI Automated Captions:
-// - Gemini (Google AI Studio, free tier) — single multimodal pass: transcription + full tashkeel + English + timestamps
-// - Groq (free tier) — whisper-large-v3 with true word-level timestamps + llama-3.3-70b-versatile tashkeel & translation
-// - OpenAI — whisper-1 with word-level timestamps + gpt-4o-mini tashkeel & translation
+// - Gemini (Google AI Studio, free tier) — gemini-3.8-flash / gemini-flash-latest multimodal pass: transcription + full tashkeel + English + timestamps
+// - Groq (free tier) — whisper-large-v3 with true word-level timestamps + openai/gpt-oss-120b tashkeel & translation
+// - OpenAI — whisper-1 (shuts down 2027-02-26) with word-level timestamps + gpt-6-luna tashkeel & translation
 // Zero server required; user's API key stays in localStorage and calls provider HTTPS APIs directly.
 
 import { ensureWordTimings, normalizeCues } from "./captions.js";
+import { t, fmtNum } from "./i18n.js";
+
+const CHUNK_SECONDS = 8 * 60;
+const TASHKEEL_BATCH_SIZE = 100;
 
 export const AI_PROVIDERS = {
-  gemini: { id: "gemini", label: "Gemini (Google AI Studio — مجاني)" },
-  groq: { id: "groq", label: "Groq (Whisper v3 كلمة بكلمة — مجاني)" },
-  openai: { id: "openai", label: "OpenAI (Whisper + GPT-4o mini)" },
+  gemini: { id: "gemini", labelKey: "providerGemini" },
+  groq: { id: "groq", labelKey: "providerGroq" },
+  openai: { id: "openai", labelKey: "providerOpenai" },
 };
+
+function fmtTpl(key, vars = {}) {
+  let s = t(key);
+  for (const [k, v] of Object.entries(vars)) {
+    s = s.replaceAll(`{${k}}`, String(v));
+  }
+  return s;
+}
 
 export function getExternalAiPrompt() {
   return `حوّل الكلام التالي (أو ملف الـ SRT المرفق) إلى كابشنز سينمائية احترافية بصيغة JSON فقط بدون أي كلام إضافي:
@@ -62,7 +74,22 @@ function extractJsonArray(text) {
   if (start !== -1 && end > start) {
     return JSON.parse(cleaned.slice(start, end + 1));
   }
-  throw new Error("Could not parse AI JSON response");
+  throw new Error(t("capAiParseErr"));
+}
+
+function offsetCues(cues, offsetSec) {
+  if (!offsetSec) return cues;
+  return cues.map((c) => ({
+    ...c,
+    start: +(c.start + offsetSec).toFixed(3),
+    end: +(c.end + offsetSec).toFixed(3),
+    words: Array.isArray(c.words)
+      ? c.words.map((w) => ({ ...w, start: +(w.start + offsetSec).toFixed(3), end: +(w.end + offsetSec).toFixed(3) }))
+      : c.words,
+    enWords: Array.isArray(c.enWords)
+      ? c.enWords.map((w) => ({ ...w, start: +(w.start + offsetSec).toFixed(3), end: +(w.end + offsetSec).toFixed(3) }))
+      : c.enWords,
+  }));
 }
 
 /**
@@ -134,9 +161,9 @@ function alignTashkeelWords(originalWords, diacritizedAr, cueStart, cueEnd) {
 
 /* ---------- Provider 1: Gemini ---------- */
 
-async function generateWithGemini(audioBlob, apiKey, { onStatus } = {}) {
-  const models = ["gemini-2.5-flash", "gemini-2.0-flash"];
-  onStatus?.("جاري رفع الصوت وتحليله بـ Gemini…");
+async function generateWithGemini(audioBlob, apiKey, { onStatus, prefix = "" } = {}) {
+  const models = ["gemini-3.8-flash", "gemini-flash-latest"];
+  onStatus?.(`${prefix}${t("capAiStatusGemini")}`);
   const buf = await audioBlob.arrayBuffer();
   const base64 = arrayBufferToBase64(buf);
   const mimeType = guessMime(audioBlob);
@@ -155,10 +182,13 @@ Return ONLY valid JSON array, no markdown fences, no commentary.`;
 
   let lastErr = null;
   for (const model of models) {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
     const res = await fetch(url, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": apiKey,
+      },
       body: JSON.stringify({
         contents: [{
           parts: [
@@ -176,7 +206,7 @@ Return ONLY valid JSON array, no markdown fences, no commentary.`;
       const data = await res.json();
       const text = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
       const arr = extractJsonArray(text);
-      return normalizeCues(arr);
+      return { cues: normalizeCues(arr), warning: null };
     }
     const errText = await res.text().catch(() => "");
     lastErr = new Error(`Gemini (${model}) HTTP ${res.status}: ${errText.slice(0, 220)}`);
@@ -185,22 +215,23 @@ Return ONLY valid JSON array, no markdown fences, no commentary.`;
       if (!/not found|not supported/i.test(errText)) throw lastErr;
     }
   }
-  throw lastErr || new Error("Gemini request failed");
+  throw lastErr || new Error(t("capAiGeminiFailed"));
 }
 
 /* ---------- Provider 2 & 3: Whisper (Groq / OpenAI) + LLM tashkeel/translation ---------- */
 
-async function generateWithWhisperAndLlm(provider, audioBlob, apiKey, { onStatus } = {}) {
+async function generateWithWhisperAndLlm(provider, audioBlob, apiKey, { onStatus, prefix = "" } = {}) {
   const isGroq = provider === "groq";
   const whisperUrl = isGroq
     ? "https://api.groq.com/openai/v1/audio/transcriptions"
     : "https://api.openai.com/v1/audio/transcriptions";
+  // whisper-1 shuts down 2027-02-26
   const whisperModel = isGroq ? "whisper-large-v3" : "whisper-1";
 
-  onStatus?.(isGroq ? "جاري تفريغ الصوت وتوقيت كل كلمة بـ Groq Whisper…" : "جاري تفريغ الصوت وتوقيت كل كلمة بـ OpenAI Whisper…");
+  onStatus?.(`${prefix}${t(isGroq ? "capAiStatusGroq" : "capAiStatusOpenai")}`);
 
   const form = new FormData();
-  const fname = audioBlob.name || "audio.mp3";
+  const fname = audioBlob.name || "audio.m4a";
   form.append("file", audioBlob, fname);
   form.append("model", whisperModel);
   form.append("response_format", "verbose_json");
@@ -229,25 +260,24 @@ async function generateWithWhisperAndLlm(provider, audioBlob, apiKey, { onStatus
       en: "",
     }));
   }
-  if (!rawCues.length) throw new Error("لم يتم العثور على كلام واضح في الصوت.");
+  if (!rawCues.length) return { cues: [], warning: null };
 
-  // Pass 2: Add full Arabic tashkeel + literary English translation while preserving word timestamps
-  onStatus?.("جاري إضافة التشكيل العربي والترجمة الإنجليزية…");
+  // Pass 2: Add full Arabic tashkeel + literary English translation in batches of <=100 lines
+  onStatus?.(`${prefix}${t("capAiStatusTashkeel")}`);
   const chatUrl = isGroq
     ? "https://api.groq.com/openai/v1/chat/completions"
     : "https://api.openai.com/v1/chat/completions";
-  const chatModel = isGroq ? "llama-3.3-70b-versatile" : "gpt-4o-mini";
+  const chatModel = isGroq ? "openai/gpt-oss-120b" : "gpt-6-luna";
 
-  const payloadLines = rawCues.map((c, idx) => ({ i: idx, text: c.ar }));
-  const cRes = await fetch(chatUrl, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
+  const byIdx = new Map();
+  let tashkeelFailed = false;
+
+  for (let startIdx = 0; startIdx < rawCues.length; startIdx += TASHKEEL_BATCH_SIZE) {
+    const slice = rawCues.slice(startIdx, startIdx + TASHKEEL_BATCH_SIZE);
+    const payloadLines = slice.map((c, offset) => ({ i: startIdx + offset, text: c.ar }));
+    const reqBody = {
       model: chatModel,
-      temperature: 0.15,
+      ...(isGroq ? { temperature: 0.15 } : {}),
       response_format: { type: "json_object" },
       messages: [
         {
@@ -259,61 +289,124 @@ async function generateWithWhisperAndLlm(provider, audioBlob, apiKey, { onStatus
           content: JSON.stringify(payloadLines),
         },
       ],
-    }),
-  });
+    };
 
-  if (cRes.ok) {
     try {
+      const cRes = await fetch(chatUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify(reqBody),
+      });
+      if (!cRes.ok) {
+        tashkeelFailed = true;
+        console.warn("[ai-captions] tashkeel pass HTTP error:", cRes.status);
+        continue;
+      }
       const cData = await cRes.json();
       const content = cData?.choices?.[0]?.message?.content || "";
       const parsed = JSON.parse(content);
       const list = Array.isArray(parsed) ? parsed : (parsed.items || parsed.cues || []);
-      const byIdx = new Map(list.map((it) => [Number(it.i), it]));
-      return normalizeCues(rawCues.map((c, idx) => {
-        const hit = byIdx.get(idx);
-        if (!hit) return c;
-        const ar = String(hit.ar || "").trim();
-        const en = String(hit.en || "").trim();
-        const words = ar ? alignTashkeelWords(c.words, ar, c.start, c.end) : c.words;
-        return { ...c, ar, en, words };
-      }));
+      if (!Array.isArray(list) || !list.length) {
+        tashkeelFailed = true;
+        continue;
+      }
+      for (const it of list) byIdx.set(Number(it.i), it);
     } catch (e) {
+      tashkeelFailed = true;
       console.warn("[ai-captions] tashkeel pass parse fallback:", e);
     }
   }
-  return normalizeCues(rawCues);
+
+  const finalCues = normalizeCues(rawCues.map((c, idx) => {
+    const hit = byIdx.get(idx);
+    if (!hit) return c;
+    const ar = String(hit.ar || "").trim();
+    const en = String(hit.en || "").trim();
+    const words = ar ? alignTashkeelWords(c.words, ar, c.start, c.end) : c.words;
+    return { ...c, ar, en, words };
+  }));
+
+  return {
+    cues: finalCues,
+    warning: tashkeelFailed ? t("capAiTashkeelWarn") : null,
+  };
+}
+
+async function runSingleChunk(provider, blob, key, opts) {
+  if (provider === "gemini") return generateWithGemini(blob, key, opts);
+  if (provider === "groq" || provider === "openai") return generateWithWhisperAndLlm(provider, blob, key, opts);
+  throw new Error(fmtTpl("capAiUnsupported", { provider }));
 }
 
 /**
- * Main entry point: prepare lightweight audio (extracting from video or shrinking huge files via callback)
- * and call the chosen provider directly from the browser.
+ * Main entry point: prepare lightweight audio (extracting from video, cut timeline,
+ * >15MB files, or >8min lessons) and call the chosen provider directly from the browser.
  *
- * @param {{
- *   provider: "gemini"|"groq"|"openai",
- *   apiKey: string,
- *   mediaFile: File,
- *   isVideo: boolean,
- *   extractSpeechAudio?: (file: File) => Promise<Blob>,
- *   onStatus?: (msg: string) => void,
- * }} opts
+ * @returns {Promise<{cues: Array, warning: string|null}>}
  */
-export async function generateAutoCaptions({ provider, apiKey, mediaFile, isVideo, extractSpeechAudio, onStatus }) {
+export async function generateAutoCaptions({
+  provider,
+  apiKey,
+  mediaFile,
+  isVideo = false,
+  hasEdits = false,
+  durationSec = 0,
+  extractSpeechAudio,
+  sliceAudioChunks,
+  onStatus,
+}) {
   const key = String(apiKey || "").trim();
-  if (!key) throw new Error("أدخل مفتاح الـ API الأول.");
-  if (!mediaFile) throw new Error("اختار ملف صوت أو فيديو الأول.");
+  if (!key) throw new Error(t("capAiNeedKey"));
+  if (!mediaFile) throw new Error(t("capAiNeedMedia"));
 
+  const isLong = Number(durationSec) > CHUNK_SECONDS;
   let audioBlob = mediaFile;
-  // Extract/compress speech audio if input is a video OR larger than 15 MB
-  if ((isVideo || mediaFile.size > 15 * 1024 * 1024) && extractSpeechAudio) {
-    onStatus?.("جاري استخراج الصوت من الملف لتسريع الـ AI…");
+
+  // Extract/compress speech audio whenever video, timeline has edits, >15 MB, or >8 min
+  if ((isVideo || hasEdits || mediaFile.size > 15 * 1024 * 1024 || isLong) && extractSpeechAudio) {
+    onStatus?.(t("capAiExtracting"));
     audioBlob = await extractSpeechAudio(mediaFile);
   }
 
-  if (provider === "gemini") {
-    return generateWithGemini(audioBlob, key, { onStatus });
+  if (isLong && sliceAudioChunks) {
+    onStatus?.(t("capAiSplitting"));
+    const chunks = await sliceAudioChunks(audioBlob, durationSec, CHUNK_SECONDS);
+    if (chunks.length > 1) {
+      const allCues = [];
+      const warnings = [];
+      for (const ch of chunks) {
+        const partLabel = fmtTpl("capAiPartProgress", { x: fmtNum(ch.index), y: fmtNum(ch.total) });
+        const prefix = `${partLabel} — `;
+        onStatus?.(partLabel);
+        try {
+          const res = await runSingleChunk(provider, ch.blob, key, { onStatus, prefix });
+          allCues.push(...offsetCues(res.cues, ch.offsetSec));
+          if (res.warning && !warnings.includes(res.warning)) warnings.push(res.warning);
+        } catch (err) {
+          if (allCues.length > 0) {
+            const failMin = Math.floor(ch.offsetSec / 60);
+            warnings.push(fmtTpl("capAiPartialWarn", { min: fmtNum(failMin), err: String(err.message || err).slice(0, 120) }));
+            break;
+          }
+          throw err;
+        }
+      }
+      if (!allCues.length && !warnings.length) {
+        throw new Error(t("capAiNoSpeech"));
+      }
+      return {
+        cues: allCues,
+        warning: warnings.length ? warnings.join(" ") : null,
+      };
+    }
   }
-  if (provider === "groq" || provider === "openai") {
-    return generateWithWhisperAndLlm(provider, audioBlob, key, { onStatus });
+
+  const single = await runSingleChunk(provider, audioBlob, key, { onStatus });
+  if (!single.cues || !single.cues.length) {
+    throw new Error(t("capAiNoSpeech"));
   }
-  throw new Error(`Unsupported provider: ${provider}`);
+  return single;
 }

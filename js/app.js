@@ -1,10 +1,11 @@
-import { drawFrame, ensureFonts, renderJpeg } from "./frame.js";
+import { drawFrame, ensureFonts, renderJpeg, resolveTitlePos } from "./frame.js";
 import { t, getLang, setLang, fmtNum, applyTranslations } from "./i18n.js";
 import {
   CAPTION_STYLES,
   HIGHLIGHT_SWATCHES,
   POSITION_PRESETS,
-  SAMPLE_CUES,
+  makeSampleCues,
+  hasSampleCues,
   ensureCaptionFonts,
   ensureWordTimings,
   drawCaptionOverlay,
@@ -29,7 +30,11 @@ import {
   undoTimeline,
   resetTimeline,
   canUndo,
-  remapCuesAfterCut,
+  applyCutToCues,
+  pushCaptionLog,
+  neutralizeCaptionLog,
+  undoCuesWithLog,
+  resetCuesWithLog,
 } from "./timeline.js";
 
 // Output sizes. Kept here so first paint does not pull in ffmpeg's loader.
@@ -53,6 +58,13 @@ const prefs = {
     try { localStorage.setItem(`dv.${k}`, v); } catch {}
   },
 };
+
+function readNumPref(key, fallback) {
+  const raw = prefs.get(key, null);
+  if (raw === null || raw === "") return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : fallback;
+}
 
 // Last image lives in IndexedDB so it survives closing the app.
 const idb = {
@@ -135,6 +147,7 @@ const state = {
 
   // Non-destructive timeline (for single video or single audio)
   timeline: null,
+  capLog: [],
 
   // Automated Captions
   captionsEnabled: false,
@@ -143,15 +156,15 @@ const state = {
   highlightColor: prefs.get("capHlColor", "#f5c55a"),
   captionFont: prefs.get("capFont", "auto"),
   captionLangMode: prefs.get("capLangMode", "both"),
-  captionSize: Number(prefs.get("capSize", "100")) || 100,
+  captionSize: readNumPref("capSize", 100),
   captionPos: readCapPos(),
   moveTarget: "caption",    // "caption" | "title" when both captions & title text are active
 
   // Background Audio
   bgAudioFile: null,
   bgAudioDuration: 0,
-  bgVolume: Number(prefs.get("bgVol", "20")) || 20,
-  origVolume: Number(prefs.get("origVol", "100")) || 100,
+  bgVolume: readNumPref("bgVol", 20),
+  origVolume: readNumPref("origVol", 100),
   bgLoop: prefs.get("bgLoop", "loop") !== "once",
   bgFadeOut: prefs.get("bgFade", "1") !== "0",
 
@@ -159,6 +172,102 @@ const state = {
   playTime: 0,
   playing: false,
 };
+
+// Per-mode caption & timeline state so switching modes never leaks captions
+const modeStore = {
+  audio: { enabled: false, cues: [], capLog: [], fileSig: null, timeline: null, aiStatus: "", aiStatusErr: false, aiWarning: "" },
+  video: { enabled: false, cues: [], capLog: [], fileSig: null, timeline: null, aiStatus: "", aiStatusErr: false, aiWarning: "" },
+};
+
+function fileSig(file) {
+  return file ? `${file.name}|${file.size}|${file.lastModified}` : null;
+}
+function timelineSig(tl) {
+  if (!tl || !Array.isArray(tl.segments) || !tl.segments.length) return "none";
+  return tl.segments.map((s) => `${s.srcStart}-${s.srcEnd}`).join(",");
+}
+function currentActiveFileSig(mode = state.sourceMode) {
+  if (mode === "video") return fileSig(state.videoFile);
+  if (state.audios.length === 1) return fileSig(state.audios[0].file);
+  return null;
+}
+function saveActiveModeState() {
+  const slot = modeStore[state.sourceMode];
+  slot.enabled = state.captionsEnabled;
+  slot.cues = state.cues;
+  slot.capLog = state.capLog;
+  slot.timeline = state.timeline;
+  const stEl = $("aiStatus");
+  const wEl = $("aiWarning");
+  slot.aiStatus = stEl && !stEl.hidden ? stEl.textContent : "";
+  slot.aiStatusErr = Boolean(stEl && stEl.classList.contains("is-error"));
+  slot.aiWarning = wEl && !wEl.hidden ? wEl.textContent : "";
+}
+function loadModeState(mode) {
+  const slot = modeStore[mode];
+  state.captionsEnabled = slot.enabled;
+  state.cues = slot.cues;
+  state.capLog = slot.capLog;
+  state.timeline = slot.timeline;
+  setAiStatus(slot.aiStatus || "", Boolean(slot.aiStatusErr));
+  setAiWarning(slot.aiWarning || "");
+}
+function clearModeCaptions(mode) {
+  const slot = modeStore[mode];
+  slot.enabled = false;
+  slot.cues = [];
+  slot.capLog = [];
+  slot.fileSig = null;
+  slot.aiStatus = "";
+  slot.aiStatusErr = false;
+  slot.aiWarning = "";
+  if (mode === state.sourceMode) {
+    state.captionsEnabled = false;
+    state.cues = [];
+    state.capLog = [];
+    setAiStatus("", false);
+    setAiWarning("");
+    renderCaptionPill();
+    renderCueList();
+  }
+}
+function handleModeFileChange(mode, nextSig, { isBatch = false } = {}) {
+  // Batch mode neither prompts nor deletes captions; keep old fileSig so re-picking original restores them.
+  if (isBatch) return;
+  if (mode === state.sourceMode) saveActiveModeState();
+  const slot = modeStore[mode];
+  if (slot.fileSig && slot.fileSig !== nextSig) {
+    const hasReal = slot.cues.some((c) => !c.sample);
+    if (!hasReal || window.confirm(t("capConfirmFileChange"))) {
+      slot.enabled = false;
+      slot.cues = [];
+      slot.capLog = [];
+      slot.aiStatus = "";
+      slot.aiStatusErr = false;
+      slot.aiWarning = "";
+      if (mode === state.sourceMode) {
+        state.captionsEnabled = false;
+        state.cues = [];
+        state.capLog = [];
+        setAiStatus("", false);
+        setAiWarning("");
+      }
+    } else {
+      // User chose Cancel -> keep existing captions on the new file, reset timeline log
+      slot.capLog = [];
+      if (mode === state.sourceMode) state.capLog = [];
+    }
+  } else if (!slot.fileSig && nextSig) {
+    // Adopt captions imported before any file was picked; reset timeline log for the new media
+    slot.capLog = [];
+    if (mode === state.sourceMode) state.capLog = [];
+  }
+  slot.fileSig = nextSig;
+  if (mode === state.sourceMode) {
+    renderCaptionPill();
+    renderCueList();
+  }
+}
 
 const shownPos = { landscape: null, portrait: null };
 const shownCapPos = { landscape: null, portrait: null, video: null };
@@ -201,8 +310,12 @@ function ensureGain(el) {
   }
 }
 
+function effectiveOrigVolume() {
+  return state.bgAudioFile ? state.origVolume / 100 : 1;
+}
+
 function syncPreviewVolumes() {
-  const orig = state.origVolume / 100;
+  const orig = effectiveOrigVolume();
   const bg = state.bgVolume / 100;
   const mainEl = state.sourceMode === "video" ? previewVideoEl : previewAudioEl;
   const mainGain = gainNodes.get(mainEl);
@@ -243,6 +356,7 @@ matchMedia("(prefers-color-scheme: light)").addEventListener?.("change", () => {
 $("langToggle").addEventListener("click", () => {
   const next = getLang() === "ar" ? "en" : "ar";
   setLang(next);
+  hint("");
   refreshDynamicText();
 });
 
@@ -254,6 +368,7 @@ $("homeBtn").addEventListener("click", () => {
 
 function refreshDynamicText() {
   applyTranslations();
+  $("groupTitleShapeText").textContent = state.sourceMode === "video" ? t("groupShapeOnly") : t("groupTitleShape");
   paintTheme();
   buildStyleCards();
   renderAudioState();
@@ -399,8 +514,16 @@ function activeMediaDuration() {
   return 0;
 }
 
+function isBatchAudio() {
+  return state.sourceMode === "audio" && state.audios.length > 1;
+}
+
 function isCaptionsActive() {
-  return state.captionsEnabled && state.cues.length > 0;
+  return !isBatchAudio() && state.captionsEnabled && state.cues.length > 0;
+}
+
+function hasRealCaptions() {
+  return state.cues.some((c) => !c.sample);
 }
 
 /* ---------- preview rendering ---------- */
@@ -556,7 +679,9 @@ function renderPreview() {
     for (const s of visibleShapes()) {
       sizePreview(s);
       const canvas = $(CANVAS[s]);
-      const titlePos = drag && drag.target === "title" && drag.shape === s ? drag.pos : state.pos[s];
+      const titlePos = drag && drag.target === "title" && drag.shape === s
+        ? drag.pos
+        : resolveTitlePos(s, state.pos[s], capOn, state.captionPos);
       shownPos[s] = drawFrame(canvas, { ...o, pos: titlePos });
 
       if (state.timeline) {
@@ -570,7 +695,7 @@ function renderPreview() {
 
       if (capOn) {
         const capPos = drag && drag.target === "caption" ? drag.pos : null;
-        const forceFirst = !state.playing && state.playTime === 0 && !state.audios.length;
+        const forceFirst = !state.playing && state.playTime === 0;
         shownCapPos[s] = drawCaptionOverlay(
           canvas.getContext("2d"),
           canvas.width,
@@ -837,18 +962,29 @@ $("resetPos").addEventListener("click", () => {
 });
 
 /* ---------- source mode switching ---------- */
+function syncBatchCaptionsUi() {
+  const batch = isBatchAudio();
+  $("captionsCard").hidden = batch;
+  $("batchCapNote").hidden = !batch;
+}
+
 function syncSourceMode() {
   const isVid = state.sourceMode === "video";
   $("audioSourceBlock").hidden = isVid;
   $("videoSourceBlock").hidden = !isVid;
-  $("imageAndTextBlock").hidden = isVid;
+  $("imageRowBlock").hidden = isVid;
+  $("textFieldsBlock").hidden = isVid;
   $("shapeChoiceAudio").hidden = isVid;
   $("shapeChoiceVideo").hidden = !isVid;
+  $("groupTitleShapeText").textContent = isVid ? t("groupShapeOnly") : t("groupTitleShape");
   for (const r of document.querySelectorAll('input[name="sourceMode"]')) {
     r.checked = r.value === state.sourceMode;
   }
+  syncBatchCaptionsUi();
   updateMakeButtonLabel();
   renderTimelineUi();
+  renderCaptionPill();
+  renderCueList();
   renderBgAudioState();
   renderPreview();
 }
@@ -856,11 +992,15 @@ function syncSourceMode() {
 document.querySelectorAll('input[name="sourceMode"]').forEach((r) =>
   r.addEventListener("change", () => {
     pausePreview();
+    saveActiveModeState();
     state.sourceMode = r.value;
     state.playTime = 0;
-    // Rebuild timeline for the newly active media if present
-    const d = state.sourceMode === "video" ? state.videoDuration : (state.audios.length === 1 ? state.audioDuration : 0);
-    state.timeline = d > 0 ? createTimeline(d) : null;
+    loadModeState(state.sourceMode);
+    if (!state.timeline) {
+      const d = state.sourceMode === "video" ? state.videoDuration : (state.audios.length === 1 ? state.audioDuration : 0);
+      state.timeline = d > 0 ? createTimeline(d) : null;
+      state.capLog = [];
+    }
     hint("");
     syncSourceMode();
   }));
@@ -887,10 +1027,16 @@ async function setVideoFile(file) {
     return;
   }
   pausePreview();
+  handleModeFileChange("video", fileSig(file));
   if (previewVideoUrl) URL.revokeObjectURL(previewVideoUrl);
   state.videoFile = file;
   state.videoDuration = 0;
   state.playTime = 0;
+  modeStore.video.timeline = null;
+  if (state.sourceMode === "video") {
+    state.timeline = null;
+    state.capLog = [];
+  }
   previewVideoUrl = URL.createObjectURL(file);
   previewVideoEl.src = previewVideoUrl;
   previewVideoEl.load();
@@ -913,7 +1059,13 @@ async function setVideoFile(file) {
   state.videoDuration = Number.isFinite(previewVideoEl.duration) ? previewVideoEl.duration : 0;
   state.videoWidth = previewVideoEl.videoWidth || 1080;
   state.videoHeight = previewVideoEl.videoHeight || 1920;
-  state.timeline = state.videoDuration > 0 ? createTimeline(state.videoDuration) : null;
+  const tl = state.videoDuration > 0 ? createTimeline(state.videoDuration) : null;
+  modeStore.video.timeline = tl;
+  modeStore.video.capLog = [];
+  if (state.sourceMode === "video") {
+    state.timeline = tl;
+    state.capLog = [];
+  }
   renderVideoState();
   renderTimelineUi();
   renderBgAudioState();
@@ -986,7 +1138,9 @@ $("clearAudios").addEventListener("click", () => {
   state.audios = [];
   state.audio = null;
   state.audioDuration = 0;
-  state.timeline = null;
+  modeStore.audio.timeline = null;
+  if (state.sourceMode === "audio") state.timeline = null;
+  clearModeCaptions("audio");
   if (previewAudioUrl) { URL.revokeObjectURL(previewAudioUrl); previewAudioUrl = ""; }
   previewAudioEl.removeAttribute("src");
   renderAudioState();
@@ -1004,11 +1158,21 @@ async function setAudios(files, { fromFolder = false } = {}) {
   }
   pausePreview();
   const ordered = valid.length > 1 ? sortFilesNaturally(valid) : valid;
+  if (ordered.length === 1) {
+    handleModeFileChange("audio", fileSig(ordered[0]));
+  } else {
+    handleModeFileChange("audio", null, { isBatch: true });
+  }
   state.audios = ordered.map((file) => ({ file, title: titleFromFile(file), shape: null }));
   state.audio = state.audios[0].file;
   state.audioDuration = 0;
   state.playTime = 0;
-  state.timeline = null;
+  modeStore.audio.timeline = null;
+  modeStore.audio.capLog = [];
+  if (state.sourceMode === "audio") {
+    state.timeline = null;
+    state.capLog = [];
+  }
   hint("");
 
   if (previewAudioUrl) { URL.revokeObjectURL(previewAudioUrl); previewAudioUrl = ""; }
@@ -1039,6 +1203,7 @@ async function renderAudioState() {
   $("pickAudio").classList.remove("is-missing");
   $("audioAction").textContent = count > 0 ? t("changeAction") : t("pickAction");
   $("clearAudios").hidden = count <= 1;
+  syncBatchCaptionsUi();
 
   if (count === 0) {
     $("audioValue").textContent = t("audioEmpty");
@@ -1068,7 +1233,13 @@ async function renderAudioState() {
       const d = await probeMediaDuration(file, "audio");
       if (state.audios.length === 1 && state.audios[0].file === file && d) {
         state.audioDuration = d;
-        if (state.sourceMode === "audio") state.timeline = createTimeline(d);
+        const tl = createTimeline(d);
+        modeStore.audio.timeline = tl;
+        modeStore.audio.capLog = [];
+        if (state.sourceMode === "audio") {
+          state.timeline = tl;
+          state.capLog = [];
+        }
         $("audioValue").textContent = `${file.name} · ${fmtDuration(d)}`;
         renderTimelineUi();
         renderBgAudioState();
@@ -1224,6 +1395,16 @@ async function renderAudioState() {
     rm.textContent = "×";
     rm.addEventListener("click", () => {
       state.audios.splice(idx, 1);
+      if (state.audios.length === 1) {
+        handleModeFileChange("audio", fileSig(state.audios[0].file));
+        state.audioDuration = 0;
+        if (previewAudioUrl) { URL.revokeObjectURL(previewAudioUrl); previewAudioUrl = ""; }
+        previewAudioUrl = URL.createObjectURL(state.audios[0].file);
+        previewAudioEl.src = previewAudioUrl;
+        previewAudioEl.load();
+      } else if (state.audios.length === 0) {
+        clearModeCaptions("audio");
+      }
       renderAudioState();
     });
 
@@ -1352,6 +1533,9 @@ function renderTimelineUi() {
     const li = document.createElement("li");
     li.className = "seg-item";
 
+    const topRow = document.createElement("div");
+    topRow.className = "seg-item-top";
+
     const num = document.createElement("span");
     num.className = "seg-item-idx";
     num.textContent = fmtNum(idx + 1);
@@ -1367,6 +1551,10 @@ function renderTimelineUi() {
       ? `Duration: ${fmtTimecodeShort(r.dur)}`
       : `المدة: ${fmtTimecodeShort(r.dur)}`;
     info.append(rng, durEl);
+    topRow.append(num, info);
+
+    const actionsRow = document.createElement("div");
+    actionsRow.className = "seg-item-actions";
 
     const playBtn = document.createElement("button");
     playBtn.type = "button";
@@ -1389,18 +1577,19 @@ function renderTimelineUi() {
         hint(t("trimKeepOneHint"));
         return;
       }
-      if (state.cues.length) {
-        state.cues = remapCuesAfterCut(state.cues, res.cutStart, res.cutEnd, ensureWordTimings);
-        renderCueList();
-        renderCaptionPill();
-      }
+      const cutRes = applyCutToCues(state.cues, res.cutStart, res.cutEnd, ensureWordTimings);
+      state.cues = cutRes.cues;
+      state.capLog = pushCaptionLog(state.capLog, cutRes.entry);
+      renderCueList();
+      renderCaptionPill();
       state.playTime = Math.min(state.playTime, editedDuration(tl));
       renderTimelineUi();
       renderBgAudioState();
       seekMediaToEditedTime(Math.max(0, res.cutStart - 0.1));
     });
 
-    li.append(num, info, playBtn, delBtn);
+    actionsRow.append(playBtn, delBtn);
+    li.append(topRow, actionsRow);
     list.append(li);
   });
 
@@ -1419,6 +1608,7 @@ $("splitHereBtn").addEventListener("click", () => {
       : "حرّك المؤشر جوه المقطع (بعيد عن البداية والنهاية) عشان تقسّمه.");
     return;
   }
+  state.capLog = pushCaptionLog(state.capLog, { kind: "none" });
   hint("");
   renderTimelineUi();
   renderPreview();
@@ -1429,11 +1619,11 @@ $("trimStartBtn").addEventListener("click", () => {
   pausePreview();
   const res = trimStartAtEditTime(state.timeline, state.playTime);
   if (!res.ok) return;
-  if (state.cues.length) {
-    state.cues = remapCuesAfterCut(state.cues, res.cutStart, res.cutEnd, ensureWordTimings);
-    renderCueList();
-    renderCaptionPill();
-  }
+  const cutRes = applyCutToCues(state.cues, res.cutStart, res.cutEnd, ensureWordTimings);
+  state.cues = cutRes.cues;
+  state.capLog = pushCaptionLog(state.capLog, cutRes.entry);
+  renderCueList();
+  renderCaptionPill();
   renderTimelineUi();
   renderBgAudioState();
   seekMediaToEditedTime(res.cutStart);
@@ -1444,11 +1634,11 @@ $("trimEndBtn").addEventListener("click", () => {
   pausePreview();
   const res = trimEndAtEditTime(state.timeline, state.playTime);
   if (!res.ok) return;
-  if (state.cues.length) {
-    state.cues = remapCuesAfterCut(state.cues, res.cutStart, res.cutEnd, ensureWordTimings);
-    renderCueList();
-    renderCaptionPill();
-  }
+  const cutRes = applyCutToCues(state.cues, res.cutStart, res.cutEnd, ensureWordTimings);
+  state.cues = cutRes.cues;
+  state.capLog = pushCaptionLog(state.capLog, cutRes.entry);
+  renderCueList();
+  renderCaptionPill();
   renderTimelineUi();
   renderBgAudioState();
   seekMediaToEditedTime(Math.max(0, res.cutStart - 0.1));
@@ -1458,6 +1648,11 @@ $("trimUndoBtn").addEventListener("click", () => {
   if (!state.timeline) return;
   pausePreview();
   if (undoTimeline(state.timeline)) {
+    const undone = undoCuesWithLog(state.cues, state.capLog, ensureWordTimings);
+    state.cues = undone.cues;
+    state.capLog = undone.log;
+    renderCueList();
+    renderCaptionPill();
     renderTimelineUi();
     renderBgAudioState();
     seekMediaToEditedTime(Math.min(state.playTime, editedDuration(state.timeline)));
@@ -1468,6 +1663,11 @@ $("trimResetBtn").addEventListener("click", () => {
   if (!state.timeline) return;
   pausePreview();
   if (resetTimeline(state.timeline)) {
+    const resetRes = resetCuesWithLog(state.cues, state.capLog, ensureWordTimings);
+    state.cues = resetRes.cues;
+    state.capLog = resetRes.log;
+    renderCueList();
+    renderCaptionPill();
     renderTimelineUi();
     renderBgAudioState();
     seekMediaToEditedTime(0);
@@ -1481,6 +1681,14 @@ document.querySelectorAll('input[name="cutTransition"]').forEach((r) =>
   }));
 
 /* ---------- STUDIO PANEL 2: AUTOMATED CAPTIONS ---------- */
+function syncCaptionSubblocks() {
+  const hideExtra = !state.captionsEnabled && state.cues.length === 0;
+  $("capStyleBlock").hidden = hideExtra;
+  $("capTextBlock").hidden = hideExtra;
+  $("capDangerZone").hidden = state.cues.length === 0;
+  $("capSampleNotice").hidden = !hasSampleCues(state.cues);
+}
+
 function renderCaptionPill() {
   const pill = $("captionsPill");
   const active = isCaptionsActive();
@@ -1497,17 +1705,20 @@ function renderCaptionPill() {
   for (const r of document.querySelectorAll('input[name="captionsEnabled"]')) {
     r.checked = (r.value === "on") === state.captionsEnabled;
   }
+  syncCaptionSubblocks();
 }
 
 document.querySelectorAll('input[name="captionsEnabled"]').forEach((r) =>
   r.addEventListener("change", () => {
     state.captionsEnabled = r.value === "on";
     if (state.captionsEnabled && !state.cues.length) {
-      // Load sample cues automatically if user turns captions on before generating/importing
-      state.cues = SAMPLE_CUES.map((c) => ensureWordTimings({ ...c, id: makeCueId() }));
+      // Load sample cues automatically (flagged sample:true so they cannot be exported by accident)
+      state.cues = makeSampleCues();
+      state.capLog = neutralizeCaptionLog(state.capLog);
       renderCueList();
     }
     if (state.captionsEnabled) state.moveTarget = "caption";
+    hint("");
     renderCaptionPill();
     renderPreview();
   }));
@@ -1584,7 +1795,8 @@ function buildStyleCards() {
       if (!state.captionsEnabled) {
         state.captionsEnabled = true;
         if (!state.cues.length) {
-          state.cues = SAMPLE_CUES.map((c) => ensureWordTimings({ ...c, id: makeCueId() }));
+          state.cues = makeSampleCues();
+          state.capLog = neutralizeCaptionLog(state.capLog);
           renderCueList();
         }
         renderCaptionPill();
@@ -1699,13 +1911,18 @@ function setAiStatus(msg, isError = false) {
   el.hidden = !msg;
 }
 
+function setAiWarning(msg) {
+  const el = $("aiWarning");
+  el.textContent = msg;
+  el.hidden = !msg;
+}
+
+let aiGenSeq = 0;
+
 $("aiGenerateBtn").addEventListener("click", async () => {
   const mediaFile = state.sourceMode === "video" ? state.videoFile : (state.audios[0] && state.audios[0].file);
   if (!mediaFile) {
-    setAiStatus(
-      getLang() === "en" ? "Pick a video or audio file first." : "اختار ملف فيديو أو صوت الأول.",
-      true,
-    );
+    setAiStatus(t("capAiNeedMedia"), true);
     return;
   }
   const key = aiKeyEl.value.trim();
@@ -1718,48 +1935,113 @@ $("aiGenerateBtn").addEventListener("click", async () => {
     return;
   }
 
+  const reqSeq = ++aiGenSeq;
+  const reqMode = state.sourceMode;
+  const reqFileSig = fileSig(mediaFile);
+  const reqTimelineSig = timelineSig(state.timeline);
+  const reqHasEdits = Boolean(state.timeline && hasEdits(state.timeline));
+  const reqSegments = reqHasEdits ? state.timeline.segments.map((s) => ({ ...s })) : null;
+  const reqDuration = activeMediaDuration();
+  const fileStillMatches = () => currentActiveFileSig(reqMode) === reqFileSig;
+  const isViewingReqMode = () => state.sourceMode === reqMode && fileStillMatches();
+
   const btn = $("aiGenerateBtn");
   btn.disabled = true;
   $("aiGenerateLabel").textContent = t("capGenerating");
   setAiStatus(t("capGenerating"), false);
+  setAiWarning("");
 
   try {
-    const cues = await generateAutoCaptions({
+    const res = await generateAutoCaptions({
       provider: aiProviderEl.value,
       apiKey: key,
       mediaFile,
-      isVideo: state.sourceMode === "video",
+      isVideo: reqMode === "video",
+      hasEdits: reqHasEdits,
+      durationSec: reqDuration,
       extractSpeechAudio: async (file) => {
         const mod = await getEngine();
         if (!mod.isLoaded()) {
-          setAiStatus(getLang() === "en" ? "Loading audio extractor…" : "جاري تجهيز أداة استخراج الصوت…");
+          if (reqSeq === aiGenSeq && isViewingReqMode()) {
+            setAiStatus(getLang() === "en" ? "Loading audio extractor…" : "جاري تجهيز أداة استخراج الصوت…");
+          }
           await mod.load();
         }
-        const segs = state.timeline && hasEdits(state.timeline) ? state.timeline.segments : null;
-        return mod.extractSpeechAudio(file, segs);
+        return mod.extractSpeechAudio(file, reqSegments);
       },
-      onStatus: (m) => setAiStatus(m, false),
+      sliceAudioChunks: async (audioBlob, durSec, chunkSec) => {
+        const mod = await getEngine();
+        if (!mod.isLoaded()) await mod.load();
+        return mod.sliceAudioChunks(audioBlob, durSec, chunkSec);
+      },
+      onStatus: (m) => {
+        if (reqSeq === aiGenSeq && isViewingReqMode()) setAiStatus(m, false);
+      },
     });
 
-    if (!cues.length) throw new Error(getLang() === "en" ? "No captions were returned." : "ماطلعش كلام واضح في الملف.");
-    state.cues = cues;
-    state.captionsEnabled = true;
-    state.moveTarget = "caption";
-    setAiStatus(
-      getLang() === "en"
-        ? `Generated ${fmtNum(cues.length)} caption lines! You can edit any line below.`
-        : `تم توليد ${fmtNum(cues.length)} سطر كابشنز بنجاح! تقدر تعدّل أي سطر تحت.`,
-      false,
-    );
-    renderCaptionPill();
-    renderCueList();
-    renderPreview();
+    if (reqSeq !== aiGenSeq) return;
+    if (!fileStillMatches()) {
+      if (state.sourceMode === reqMode) {
+        setAiStatus(t("capAiDiscarded"), false);
+        setAiWarning("");
+      }
+      return;
+    }
+
+    const cues = res && Array.isArray(res.cues) ? res.cues : [];
+    if (!cues.length) throw new Error(t("capAiNoSpeech"));
+
+    const curTl = state.sourceMode === reqMode ? state.timeline : modeStore[reqMode].timeline;
+    const cutsChanged = timelineSig(curTl) !== reqTimelineSig;
+    const warnParts = [];
+    if (res && res.warning) warnParts.push(res.warning);
+    if (cutsChanged) warnParts.push(t("capAiCutsChangedWarn"));
+    const finalWarn = warnParts.join(" ");
+    const doneMsg = getLang() === "en"
+      ? `Generated ${fmtNum(cues.length)} caption lines! You can edit any line below.`
+      : `تم توليد ${fmtNum(cues.length)} سطر كابشنز بنجاح! تقدر تعدّل أي سطر تحت.`;
+
+    if (state.sourceMode === reqMode) {
+      state.cues = cues;
+      state.captionsEnabled = true;
+      state.capLog = neutralizeCaptionLog(state.capLog);
+      state.moveTarget = "caption";
+      hint("");
+      setAiStatus(doneMsg, false);
+      setAiWarning(finalWarn);
+      saveActiveModeState();
+      renderCaptionPill();
+      renderCueList();
+      renderPreview();
+    } else {
+      // User switched to the other mode while generating, but reqMode's file still matches: store it there!
+      const slot = modeStore[reqMode];
+      slot.cues = cues;
+      slot.enabled = true;
+      slot.capLog = neutralizeCaptionLog(slot.capLog);
+      slot.aiStatus = doneMsg;
+      slot.aiStatusErr = false;
+      slot.aiWarning = finalWarn;
+    }
   } catch (err) {
     console.error("[ai-captions]", err);
-    setAiStatus(String(err.message || err), true);
+    if (reqSeq !== aiGenSeq) return;
+    if (!fileStillMatches()) {
+      if (state.sourceMode === reqMode) {
+        setAiStatus(t("capAiDiscarded"), false);
+        setAiWarning("");
+      }
+    } else if (state.sourceMode === reqMode) {
+      setAiStatus(String(err.message || err), true);
+    } else {
+      modeStore[reqMode].aiStatus = String(err.message || err);
+      modeStore[reqMode].aiStatusErr = true;
+    }
   } finally {
-    btn.disabled = false;
-    $("aiGenerateLabel").textContent = t("capGenerateBtn");
+    if (reqSeq === aiGenSeq) {
+      btn.disabled = false;
+      $("aiGenerateLabel").textContent = t("capGenerateBtn");
+    }
   }
 });
 
@@ -1779,7 +2061,10 @@ $("srtInput").addEventListener("change", async () => {
   }
   state.cues = parsed;
   state.captionsEnabled = true;
+  state.capLog = neutralizeCaptionLog(state.capLog);
   state.moveTarget = "caption";
+  hint("");
+  setAiWarning("");
   setAiStatus(getLang() === "en" ? `Imported ${fmtNum(parsed.length)} caption lines.` : `تم استيراد ${fmtNum(parsed.length)} سطر.`, false);
   renderCaptionPill();
   renderCueList();
@@ -1803,6 +2088,7 @@ $("enSrtInput").addEventListener("change", async () => {
 });
 
 $("pasteCaptionsBtn").addEventListener("click", () => {
+  $("capOtherWays").open = true;
   $("pasteBox").hidden = !$("pasteBox").hidden;
   if (!$("pasteBox").hidden) $("pasteTextarea").focus();
 });
@@ -1817,9 +2103,12 @@ $("pasteApplyBtn").addEventListener("click", () => {
   }
   state.cues = parsed;
   state.captionsEnabled = true;
+  state.capLog = neutralizeCaptionLog(state.capLog);
   state.moveTarget = "caption";
+  hint("");
   $("pasteBox").hidden = true;
   $("pasteTextarea").value = "";
+  setAiWarning("");
   setAiStatus(getLang() === "en" ? `Applied ${fmtNum(parsed.length)} caption lines.` : `تم تطبيق ${fmtNum(parsed.length)} سطر.`, false);
   renderCaptionPill();
   renderCueList();
@@ -1831,6 +2120,7 @@ $("copyPromptBtn").addEventListener("click", async () => {
     await navigator.clipboard.writeText(getExternalAiPrompt());
     setAiStatus(t("capPromptCopied"), false);
   } catch {
+    $("capOtherWays").open = true;
     $("pasteBox").hidden = false;
     $("pasteTextarea").value = getExternalAiPrompt();
     $("pasteTextarea").select();
@@ -1839,10 +2129,13 @@ $("copyPromptBtn").addEventListener("click", async () => {
 });
 
 $("loadSampleBtn").addEventListener("click", () => {
-  state.cues = SAMPLE_CUES.map((c) => ensureWordTimings({ ...c, id: makeCueId() }));
+  if (hasRealCaptions() && !window.confirm(t("capConfirmSample"))) return;
+  state.cues = makeSampleCues();
   state.captionsEnabled = true;
+  state.capLog = neutralizeCaptionLog(state.capLog);
   state.moveTarget = "caption";
   setAiStatus("", false);
+  setAiWarning("");
   renderCaptionPill();
   renderCueList();
   renderPreview();
@@ -1861,9 +2154,13 @@ $("exportSrtBtn").addEventListener("click", () => {
 });
 
 $("clearCaptionsBtn").addEventListener("click", () => {
+  if (hasRealCaptions() && !window.confirm(t("capConfirmClear"))) return;
   state.cues = [];
   state.captionsEnabled = false;
+  state.capLog = neutralizeCaptionLog(state.capLog);
+  hint("");
   setAiStatus("", false);
+  setAiWarning("");
   renderCaptionPill();
   renderCueList();
   renderPreview();
@@ -1874,13 +2171,14 @@ function renderCueList() {
   const list = $("cueList");
   list.textContent = "";
   $("capEmptyNote").hidden = state.cues.length > 0;
+  syncCaptionSubblocks();
 
   state.cues.forEach((cue, idx) => {
     const li = document.createElement("li");
     li.className = "cue-item";
 
-    const top = document.createElement("div");
-    top.className = "cue-top";
+    const metaRow = document.createElement("div");
+    metaRow.className = "cue-meta-row";
 
     const num = document.createElement("span");
     num.className = "cue-num";
@@ -1894,7 +2192,13 @@ function renderCueList() {
     startInp.addEventListener("change", () => {
       const v = parseTimecode(startInp.value);
       if (Number.isFinite(v) && v >= 0) {
-        state.cues[idx] = ensureWordTimings({ ...state.cues[idx], start: v, end: Math.max(v + 0.3, state.cues[idx].end) });
+        state.cues[idx] = ensureWordTimings({
+          ...state.cues[idx],
+          start: v,
+          end: Math.max(v + 0.3, state.cues[idx].end),
+          words: null,
+          enWords: null,
+        });
         startInp.value = fmtTimecodeShort(state.cues[idx].start);
         endInp.value = fmtTimecodeShort(state.cues[idx].end);
         renderPreview();
@@ -1915,13 +2219,23 @@ function renderCueList() {
     endInp.addEventListener("change", () => {
       const v = parseTimecode(endInp.value);
       if (Number.isFinite(v) && v > state.cues[idx].start + 0.15) {
-        state.cues[idx] = ensureWordTimings({ ...state.cues[idx], end: v });
+        state.cues[idx] = ensureWordTimings({
+          ...state.cues[idx],
+          end: v,
+          words: null,
+          enWords: null,
+        });
         endInp.value = fmtTimecodeShort(state.cues[idx].end);
         renderPreview();
       } else {
         endInp.value = fmtTimecodeShort(state.cues[idx].end);
       }
     });
+
+    const timePair = document.createElement("div");
+    timePair.className = "cue-time-pair";
+    timePair.append(startInp, sep, endInp);
+    metaRow.append(num, timePair);
 
     const actions = document.createElement("div");
     actions.className = "cue-actions";
@@ -1947,7 +2261,6 @@ function renderCueList() {
     });
 
     actions.append(jumpBtn, delBtn);
-    top.append(num, startInp, sep, endInp, actions);
 
     const arInp = document.createElement("input");
     arInp.type = "text";
@@ -1955,11 +2268,14 @@ function renderCueList() {
     arInp.value = cue.ar || "";
     arInp.placeholder = t("capCueArPlaceholder");
     arInp.addEventListener("input", () => {
-      state.cues[idx] = ensureWordTimings({ ...state.cues[idx], ar: arInp.value });
+      const { sample: _s, ...rest } = state.cues[idx];
+      state.cues[idx] = ensureWordTimings({ ...rest, ar: arInp.value });
       state.playTime = Math.max(state.cues[idx].start + 0.1, Math.min(state.playTime, state.cues[idx].end - 0.05));
       if (state.playTime < state.cues[idx].start || state.playTime > state.cues[idx].end) {
         state.playTime = state.cues[idx].start + (state.cues[idx].end - state.cues[idx].start) * 0.4;
       }
+      syncCaptionSubblocks();
+      hint("");
       renderPreview();
     });
 
@@ -1969,16 +2285,20 @@ function renderCueList() {
     enInp.value = cue.en || "";
     enInp.placeholder = t("capCueEnPlaceholder");
     enInp.addEventListener("input", () => {
-      state.cues[idx] = ensureWordTimings({ ...state.cues[idx], en: enInp.value });
+      const { sample: _s, ...rest } = state.cues[idx];
+      state.cues[idx] = ensureWordTimings({ ...rest, en: enInp.value });
+      syncCaptionSubblocks();
+      hint("");
       renderPreview();
     });
 
-    li.append(top, arInp, enInp);
+    li.append(metaRow, actions, arInp, enInp);
     list.append(li);
   });
 }
 
 $("addCueBtn").addEventListener("click", () => {
+  state.cues = state.cues.filter((c) => !c.sample);
   const last = state.cues[state.cues.length - 1];
   const start = last ? +(last.end + 0.1).toFixed(2) : +state.playTime.toFixed(2);
   const end = +(start + 3.0).toFixed(2);
@@ -2018,6 +2338,7 @@ $("bgAudioInput").addEventListener("change", async () => {
   previewBgEl.src = previewBgUrl;
   previewBgEl.load();
   renderBgAudioState();
+  syncPreviewVolumes();
   const d = await probeMediaDuration(f, "audio");
   if (state.bgAudioFile === f) {
     state.bgAudioDuration = d;
@@ -2032,6 +2353,7 @@ $("clearBgAudio").addEventListener("click", () => {
   if (previewBgUrl) { URL.revokeObjectURL(previewBgUrl); previewBgUrl = ""; }
   previewBgEl.removeAttribute("src");
   renderBgAudioState();
+  syncPreviewVolumes();
 });
 
 function renderBgAudioState() {
@@ -2258,6 +2580,14 @@ async function make() {
     }
   }
 
+  // A2: Refuse to export while captions are active and contain unedited sample lines
+  if (isCaptionsActive() && hasSampleCues(state.cues)) {
+    hint(t("capSampleExportBlocked"));
+    $("captionsCard").open = true;
+    $("captionsCard").scrollIntoView({ behavior: "smooth", block: "center" });
+    return;
+  }
+
   hint("");
   clearResults();
   setRunning(true);
@@ -2299,7 +2629,7 @@ async function runVideoProject(my) {
   const cutsExist = hasEdits(state.timeline);
   const captionsExist = isCaptionsActive();
   const bgExist = Boolean(state.bgAudioFile);
-  const volChanged = state.origVolume !== 100;
+  const volChanged = bgExist && state.origVolume !== 100;
   const needsReencode = cutsExist || captionsExist || shape !== "original";
 
   const mod = await getEngine();
@@ -2321,7 +2651,7 @@ async function runVideoProject(my) {
       segments: state.timeline ? state.timeline.segments : null,
       transition: state.timeline ? state.timeline.transition : "fade",
       fadeSec: state.timeline ? state.timeline.fadeSec : 0.32,
-      origVolume: state.origVolume / 100,
+      origVolume: effectiveOrigVolume(),
       bgFile: state.bgAudioFile,
       bgVolume: state.bgVolume / 100,
       bgLoop: state.bgLoop,
@@ -2349,7 +2679,7 @@ async function runVideoProject(my) {
     segments: state.timeline ? state.timeline.segments : null,
     transition: state.timeline ? state.timeline.transition : "fade",
     fadeSec: state.timeline ? state.timeline.fadeSec : 0.32,
-    origVolume: state.origVolume / 100,
+    origVolume: effectiveOrigVolume(),
     bgFile: state.bgAudioFile,
     bgVolume: state.bgVolume / 100,
     bgLoop: state.bgLoop,
@@ -2412,7 +2742,7 @@ async function runSingleAudioProject(my, shapes, title) {
   const captionsExist = isCaptionsActive();
   const cutsExist = hasEdits(state.timeline);
   const bgExist = Boolean(state.bgAudioFile);
-  const volChanged = state.origVolume !== 100;
+  const volChanged = bgExist && state.origVolume !== 100;
   const needsAudioProcess = cutsExist || bgExist || volChanged;
 
   // Sub-path B1: Animated Captions enabled -> render with WebCodecs Studio Engine
@@ -2432,7 +2762,7 @@ async function runSingleAudioProject(my, shapes, title) {
       segments: state.timeline ? state.timeline.segments : null,
       transition: state.timeline ? state.timeline.transition : "fade",
       fadeSec: state.timeline ? state.timeline.fadeSec : 0.32,
-      origVolume: state.origVolume / 100,
+      origVolume: effectiveOrigVolume(),
       bgFile: state.bgAudioFile,
       bgVolume: state.bgVolume / 100,
       bgLoop: state.bgLoop,
@@ -2449,7 +2779,7 @@ async function runSingleAudioProject(my, shapes, title) {
       const baseOpts = frameOptions(title, $("name").value.trim());
       for (const s of shapes) {
         const blob = await renderStillWithCaptions({
-          frameOpts: { ...baseOpts, pos: state.pos[s] },
+          frameOpts: { ...baseOpts, pos: resolveTitlePos(s, state.pos[s], true, state.captionPos) },
           width: SIZES[s].w,
           height: SIZES[s].h,
           m4aBytes: mixed.bytes,
@@ -2491,7 +2821,7 @@ async function runSingleAudioProject(my, shapes, title) {
       segments: state.timeline ? state.timeline.segments : null,
       transition: state.timeline ? state.timeline.transition : "fade",
       fadeSec: state.timeline ? state.timeline.fadeSec : 0.32,
-      origVolume: state.origVolume / 100,
+      origVolume: effectiveOrigVolume(),
       bgFile: state.bgAudioFile,
       bgVolume: state.bgVolume / 100,
       bgLoop: state.bgLoop,
@@ -2504,7 +2834,7 @@ async function runSingleAudioProject(my, shapes, title) {
 
     const frames = {};
     const o = frameOptions(title, $("name").value.trim());
-    for (const s of shapes) frames[s] = await renderJpeg({ ...o, pos: state.pos[s] }, SIZES[s].w, SIZES[s].h);
+    for (const s of shapes) frames[s] = await renderJpeg({ ...o, pos: resolveTitlePos(s, state.pos[s], false, state.captionPos) }, SIZES[s].w, SIZES[s].h);
     if (my !== job) return;
 
     let usedWebCodecs = false;
@@ -2547,7 +2877,7 @@ async function runSingleAudioProject(my, shapes, title) {
   // Sub-path B3: Original zero-regression fast path (Audio + Image only)
   const frames = {};
   const o = frameOptions(title, $("name").value.trim());
-  for (const s of shapes) frames[s] = await renderJpeg({ ...o, pos: state.pos[s] }, SIZES[s].w, SIZES[s].h);
+  for (const s of shapes) frames[s] = await renderJpeg({ ...o, pos: resolveTitlePos(s, state.pos[s], false, state.captionPos) }, SIZES[s].w, SIZES[s].h);
   if (my !== job) return;
 
   let usedWebCodecs = false;
@@ -2842,7 +3172,7 @@ async function runBatch(my, shapes) {
           if (!mod.isLoaded()) await mod.load();
           const mixed = await mod.prepareStudioAudio({
             mainFile: item.file,
-            origVolume: state.origVolume / 100,
+            origVolume: effectiveOrigVolume(),
             bgFile: state.bgAudioFile,
             bgVolume: state.bgVolume / 100,
             bgLoop: state.bgLoop,
@@ -3059,12 +3389,18 @@ $("newBtn").addEventListener("click", () => {
   state.videoFile = null;
   state.videoDuration = 0;
   state.timeline = null;
+  state.capLog = [];
   state.playTime = 0;
+  modeStore.audio.timeline = null;
+  modeStore.video.timeline = null;
+  clearModeCaptions("audio");
+  clearModeCaptions("video");
   $("title").value = "";
   renderAudioState();
   renderVideoState();
   renderTimelineUi();
   renderBgAudioState();
+  renderPreview();
   show("formView");
 });
 

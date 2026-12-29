@@ -46,411 +46,486 @@
 
 <main id="app">
   <!-- FORM -->
-  <section id="formView" class="view" aria-label="تجهيز الفيديو">
-    <!-- Source mode switcher -->
-    <fieldset class="choice">
-      <legend data-i18n="sourceLegend">هتبدأ بإيه؟</legend>
-      <div class="seg seg-two" role="radiogroup">
-        <label><input type="radio" name="sourceMode" value="audio" checked><span><b data-i18n="sourceAudioTitle">صوت + صورة</b><small data-i18n="sourceAudioSub">تحويل تسجيل لفيديو</small></span></label>
-        <label><input type="radio" name="sourceMode" value="video"><span><b data-i18n="sourceVideoTitle">فيديو جاهز</b><small data-i18n="sourceVideoSub">كابشنز وصوت خلفي</small></span></label>
-      </div>
-    </fieldset>
+  <section id="formView" class="view form-groups" aria-label="تجهيز الفيديو">
 
-    <!-- Live Preview -->
-    <figure class="preview" id="preview" data-shape="landscape">
-      <div class="pv pv-landscape"><canvas id="pvLandscape" width="640" height="360" aria-label="شكل الفيديو العرضي" role="img"></canvas></div>
-      <div class="pv pv-portrait"><canvas id="pvPortrait" width="270" height="480" aria-label="شكل الفيديو الطولي" role="img"></canvas></div>
-      <div class="pv pv-video" hidden><canvas id="pvVideo" width="480" height="854" aria-label="معاينة الفيديو" role="img"></canvas></div>
-      <figcaption id="previewNote" data-i18n="previewIdle">ده شكل الفيديو</figcaption>
-    </figure>
-
-    <!-- Live Preview Playback & Timeline Scrub Bar -->
-    <div class="player-bar" id="playerBar" hidden>
-      <button type="button" class="play-btn" id="playToggle" data-i18n-aria="playPreview" aria-label="تشغيل المعاينة">
-        <svg class="i i-play" viewBox="0 0 24 24" aria-hidden="true"><polygon points="6,4 20,12 6,20" fill="currentColor" stroke="none"/></svg>
-        <svg class="i i-pause" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1" fill="currentColor" stroke="none"/><rect x="14" y="4" width="4" height="16" rx="1" fill="currentColor" stroke="none"/></svg>
-      </button>
-      <div class="scrubber-wrap">
-        <div class="seg-track" id="segTrack" aria-hidden="true"></div>
-        <input type="range" id="playScrub" class="scrubber" min="0" max="100" step="0.05" value="0" aria-label="التحكم في وقت المعاينة">
-      </div>
-      <span class="time-readout" id="timeReadout">00:00 / 00:00</span>
-    </div>
-
-    <!-- Drag / Nudge position controls -->
-    <div class="move" id="moveBox" hidden>
-      <div class="move-head">
-        <span class="field-label" id="moveLabel" data-i18n="moveLabel">مكان الكلام على الصورة</span>
-        <div class="move-target-seg" id="moveTargetSeg" hidden>
-          <button type="button" class="chip-btn is-on" data-move-target="caption" data-i18n="moveTargetCaption">الكابشن</button>
-          <button type="button" class="chip-btn" data-move-target="title" data-i18n="moveTargetTitle">العنوان</button>
-        </div>
-      </div>
-      <div class="move-row" role="group" aria-labelledby="moveLabel">
-        <button type="button" class="move-btn" data-dx="0" data-dy="-1" data-i18n-aria="moveUp" aria-label="فوق">
-          <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
-        </button>
-        <button type="button" class="move-btn" data-dx="0" data-dy="1" data-i18n-aria="moveDown" aria-label="تحت">
-          <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M19 12l-7 7-7-7"/></svg>
-        </button>
-        <button type="button" class="move-btn" data-dx="1" data-dy="0" data-i18n-aria="moveRight" aria-label="يمين">
-          <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5l7 7-7 7"/></svg>
-        </button>
-        <button type="button" class="move-btn" data-dx="-1" data-dy="0" data-i18n-aria="moveLeft" aria-label="شمال">
-          <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5M12 19l-7-7 7-7"/></svg>
-        </button>
-        <button type="button" class="link move-reset" id="resetPos" data-i18n="resetPos">رجّع مكانه</button>
-      </div>
-    </div>
-
-    <!-- AUDIO SOURCE PICKER -->
-    <div id="audioSourceBlock" class="stack">
-      <button class="row" id="pickAudio" type="button">
-        <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2.5" width="6" height="12" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21.5M8.5 21.5h7"/></svg>
-        <span class="row-text">
-          <span class="row-label" data-i18n="audioLabel">التسجيل</span>
-          <span class="row-value" id="audioValue" data-i18n="audioEmpty">اضغط واختار تسجيل أو أكتر</span>
-        </span>
-        <span class="row-action" id="audioAction" data-i18n="pickAction">اختار</span>
-      </button>
-      <div class="audio-tools">
-        <button type="button" class="link audio-tool-btn" id="pickFolder">
-          <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
-          <span data-i18n="pickFolder">اختار مجلد كامل</span>
-        </button>
-        <button type="button" class="link audio-tool-btn" id="clearAudios" hidden data-i18n="clearAll">مسح الكل</button>
-      </div>
-      <input type="file" id="audioInput" accept="audio/*,.m4a,.mp3,.ogg,.opus,.amr,.wav,.aac,.wma,.flac,.webm" multiple hidden>
-      <input type="file" id="folderInput" webkitdirectory multiple hidden>
-
-      <div class="batch-box" id="batchBox" hidden>
-        <div class="batch-head">
-          <span class="field-label" id="batchCount"></span>
-          <small class="batch-note" data-i18n="batchAutoTitle">عنوان كل فيديو هيتاخد تلقائي من اسم الملف</small>
-        </div>
-        <ul class="batch-list" id="batchList"></ul>
-      </div>
-
-      <details class="alt-pick">
-        <summary data-i18n="altPickSummary">الأسماء مش ظاهرة في شاشة اختيار الملفات؟</summary>
-        <p data-i18n="altPickBody">الشاشة دي بتاعة الموبايل نفسه، وبتطلع من غير أسماء في بعض موبايلات شاومي (HyperOS)، ومش من التطبيق. تقدر تستغنى عنها: افتح التسجيل من تطبيق التسجيلات أو مدير الملفات واضغط «مشاركة» واختار «صانع الفيديو»، وهيتفتح هنا جاهز. نفس الطريقة تنفع للصورة.</p>
-      </details>
-    </div>
-
-    <!-- VIDEO SOURCE PICKER -->
-    <div id="videoSourceBlock" class="stack" hidden>
-      <button class="row" id="pickVideo" type="button">
-        <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="5" width="14" height="14" rx="2.5"/><path d="M16.5 10l5-3v10l-5-3z"/></svg>
-        <span class="row-text">
-          <span class="row-label" data-i18n="videoLabel">الفيديو</span>
-          <span class="row-value" id="videoValue" data-i18n="videoEmpty">اضغط واختار فيديو MP4 أو MOV</span>
-        </span>
-        <span class="row-action" id="videoAction" data-i18n="pickAction">اختار</span>
-      </button>
-      <input type="file" id="videoInput" accept="video/*,.mp4,.mov,.webm,.m4v" hidden>
-    </div>
-
-    <!-- IMAGE & LESSON TEXT (Audio+Image mode only) -->
-    <div id="imageAndTextBlock" class="stack">
-      <div class="row row-image" id="imageRow">
-        <canvas class="thumb" id="imageThumb" width="112" height="84" aria-hidden="true"></canvas>
-        <span class="row-text">
-          <span class="row-label" data-i18n="imageLabel">الصورة</span>
-          <span class="row-value" id="imageValue" data-i18n="imageNone">من غير صورة</span>
-        </span>
-        <span class="row-buttons">
-          <button type="button" class="link" id="pickImage" data-i18n="pickImage">اختار صورة</button>
-          <button type="button" class="link" id="cropImage" hidden data-i18n="cropImage">قصّ</button>
-          <button type="button" class="link" id="clearImage" hidden data-i18n="clearImage">شيلها</button>
-        </span>
-      </div>
-      <input type="file" id="imageInput" accept="image/*" hidden>
-
-      <fieldset class="choice">
-        <legend data-i18n="textModeLegend">الكلام اللي على الصورة</legend>
-        <div class="seg seg-two" role="radiogroup">
-          <label><input type="radio" name="textMode" value="both" checked><span><b data-i18n="textModeBoth">بالكلام</b><small data-i18n="textModeBothSub">العنوان واسم الشيخ</small></span></label>
-          <label><input type="radio" name="textMode" value="none"><span><b data-i18n="textModeNone">الصورة بس</b><small data-i18n="textModeNoneSub">من غير كلام</small></span></label>
-        </div>
-      </fieldset>
-
-      <label class="field" id="titleField">
-        <span class="field-label" data-i18n="titleLabel">عنوان الدرس</span>
-        <input type="text" id="title" autocomplete="off" enterkeyhint="done" data-i18n-placeholder="titlePlaceholder" placeholder="مثلًا: شرح الأربعين النووية، الحديث الثالث">
-      </label>
-
-      <label class="field" id="nameField">
-        <span class="field-label"><span data-i18n="nameLabel">اسم الشيخ</span> <small data-i18n="nameSavedNote">(بيتحفظ لكل مرة)</small></span>
-        <input type="text" id="name" autocomplete="off" enterkeyhint="done" data-i18n-placeholder="namePlaceholder" placeholder="اكتب الاسم مرة واحدة">
-      </label>
-    </div>
-
-    <!-- VIDEO FORMAT / SHAPE -->
-    <fieldset class="choice" id="shapeChoiceAudio">
-      <legend data-i18n="shapeLegend">شكل الفيديو</legend>
-      <div class="seg seg-shape" role="radiogroup">
-        <label><input type="radio" name="shape" value="landscape" checked><span><b data-i18n="shapeLandscape">عرضي</b><small data-i18n="shapeLandscapeSub">يوتيوب وفيسبوك</small></span></label>
-        <label><input type="radio" name="shape" value="portrait"><span><b data-i18n="shapePortrait">طولي</b><small data-i18n="shapePortraitSub">تيك توك وإنستجرام</small></span></label>
-        <label><input type="radio" name="shape" value="both"><span><b data-i18n="shapeBoth">الاتنين</b><small data-i18n="shapeBothSub">فيديوهين</small></span></label>
-      </div>
-    </fieldset>
-
-    <fieldset class="choice" id="shapeChoiceVideo" hidden>
-      <legend data-i18n="shapeLegend">شكل الفيديو</legend>
-      <div class="seg seg-shape" role="radiogroup">
-        <label><input type="radio" name="videoShape" value="original" checked><span><b data-i18n="shapeOriginal">الأصلي</b><small data-i18n="shapeOriginalSub">نفس مقاس الفيديو</small></span></label>
-        <label><input type="radio" name="videoShape" value="portrait"><span><b data-i18n="shapePortrait">طولي</b><small data-i18n="shapePortraitSub">تيك توك وإنستجرام</small></span></label>
-        <label><input type="radio" name="videoShape" value="landscape"><span><b data-i18n="shapeLandscape">عرضي</b><small data-i18n="shapeLandscapeSub">يوتيوب وفيسبوك</small></span></label>
-      </div>
-    </fieldset>
-
-    <!-- STUDIO PANEL 1: TRIM & SPLIT TIMELINE -->
-    <details class="studio-card" id="trimCard" hidden>
-      <summary class="studio-head">
-        <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><path d="M8.1 7.5L20 18M20 6L8.1 16.5"/></svg>
-        <span class="studio-head-text">
-          <span class="studio-title" data-i18n="trimSectionTitle">قص وتقطيع الفيديو (Trim &amp; Split)</span>
-          <span class="studio-sub" data-i18n="trimSectionSub">اقطع من الأول أو الآخر، أو قسّم وشيل حتة من النص بسهولة</span>
-        </span>
-        <span class="studio-pill" id="trimPill">الأصلي</span>
-      </summary>
-      <div class="studio-body">
-        <div class="trim-actions">
-          <button type="button" class="tool-btn is-primary" id="splitHereBtn">
-            <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><path d="M8.1 7.5L20 18M20 6L8.1 16.5"/></svg>
-            <span data-i18n="trimSplitBtn">قسّم هنا (Split)</span>
-          </button>
-          <button type="button" class="tool-btn" id="trimStartBtn" data-i18n="trimSetStartBtn">قص اللي قبله</button>
-          <button type="button" class="tool-btn" id="trimEndBtn" data-i18n="trimSetEndBtn">قص اللي بعده</button>
-          <button type="button" class="tool-btn" id="trimUndoBtn" disabled data-i18n="trimUndoBtn">تراجع</button>
-          <button type="button" class="tool-btn" id="trimResetBtn" disabled data-i18n="trimResetBtn">رجّع الأصل</button>
-        </div>
-
-        <div class="field-group">
-          <span class="field-label" data-i18n="trimSegmentsTitle">مقاطع الفيديو الحالية</span>
-          <ul class="seg-list" id="segList"></ul>
-        </div>
-
+    <!-- GROUP 1: YOUR FILES -->
+    <section class="group-panel" id="groupFiles" aria-labelledby="groupFilesHeading">
+      <h2 class="group-head" id="groupFilesHeading">
+        <span class="group-badge" aria-hidden="true"></span>
+        <span data-i18n="groupFiles">ملفاتك</span>
+      </h2>
+      <div class="group-body">
+        <!-- Source mode switcher -->
         <fieldset class="choice">
-          <legend data-i18n="trimTransLabel">الانتقال بين المقاطع</legend>
+          <legend data-i18n="sourceLegend">هتبدأ بإيه؟</legend>
           <div class="seg seg-two" role="radiogroup">
-            <label><input type="radio" name="cutTransition" value="fade" checked><span><b data-i18n="trimTransFade">Fade بسيط</b><small data-i18n="trimTransFadeSub">انتقال ناعم بدون إحساس بالقطع</small></span></label>
-            <label><input type="radio" name="cutTransition" value="jump"><span><b data-i18n="trimTransJump">Jump Cut</b><small data-i18n="trimTransJumpSub">قطع مباشر سريع</small></span></label>
+            <label><input type="radio" name="sourceMode" value="audio" checked><span><b data-i18n="sourceAudioTitle">صوت + صورة</b><small data-i18n="sourceAudioSub">تحويل تسجيل لفيديو</small></span></label>
+            <label><input type="radio" name="sourceMode" value="video"><span><b data-i18n="sourceVideoTitle">فيديو جاهز</b><small data-i18n="sourceVideoSub">كابشنز وصوت خلفي</small></span></label>
           </div>
         </fieldset>
-      </div>
-    </details>
 
-    <!-- STUDIO PANEL 2: AUTOMATED CAPTIONS -->
-    <details class="studio-card" id="captionsCard">
-      <summary class="studio-head">
-        <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="4.5" width="19" height="15" rx="2.5"/><path d="M6.5 11.5h5M13.5 11.5h4M6.5 15h8"/></svg>
-        <span class="studio-head-text">
-          <span class="studio-title" data-i18n="capSectionTitle">الكابشنز والترجمة التلقائية</span>
-          <span class="studio-sub" data-i18n="capSectionSub">تشكيل عربي + ترجمة إنجليزي + تمييز الكلمة</span>
-        </span>
-        <span class="studio-pill" id="captionsPill" data-i18n="capOff">مقفول</span>
-      </summary>
-      <div class="studio-body">
-        <!-- Enable switch -->
-        <div class="toggle-row">
-          <span class="field-label" data-i18n="capEnableLabel">تفعيل الكابشنز</span>
-          <div class="seg seg-two seg-compact" role="radiogroup">
-            <label><input type="radio" name="captionsEnabled" value="off" checked><span data-i18n="capOff">مقفول</span></label>
-            <label><input type="radio" name="captionsEnabled" value="on"><span data-i18n="capOn">شغّال</span></label>
-          </div>
-        </div>
-
-        <!-- AI Auto-Generate -->
-        <div class="subpanel">
-          <span class="field-label" data-i18n="capAiTitle">توليد تلقائي بالـ AI</span>
-          <div class="ai-grid">
-            <label class="field">
-              <span class="field-label" data-i18n="capProviderLabel">مزوّد الـ AI</span>
-              <select id="aiProvider" class="select-input">
-                <option value="gemini" data-i18n="providerGemini">Gemini (Google AI Studio — مجاني)</option>
-                <option value="groq" data-i18n="providerGroq">Groq (Whisper v3 كلمة بكلمة — مجاني)</option>
-                <option value="openai" data-i18n="providerOpenai">OpenAI (Whisper + GPT-4o mini)</option>
-              </select>
-            </label>
-            <label class="field">
-              <span class="field-label" data-i18n="capApiKeyLabel">مفتاح الـ API</span>
-              <div class="key-wrap">
-                <input type="password" id="aiApiKey" autocomplete="off" spellcheck="false" data-i18n-placeholder="capApiKeyPlaceholder" placeholder="الصق المفتاح هنا (بيتحفظ على جهازك بس)">
-                <button type="button" class="icon-btn" id="toggleKeyVis" aria-label="إظهار أو إخفاء المفتاح">
-                  <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6z"/><circle cx="12" cy="12" r="2.5"/></svg>
-                </button>
-              </div>
-            </label>
-          </div>
-
-          <details class="alt-pick key-help">
-            <summary data-i18n="capKeyHelpSummary">إزاي تجيب مفتاح مجاني في دقيقة؟</summary>
-            <p id="capKeyHelpBody" data-i18n="capKeyHelpBody">١. Gemini (مجاني): افتح aistudio.google.com واضغط Get API key.</p>
-          </details>
-
-          <button type="button" class="btn btn-primary ai-gen-btn" id="aiGenerateBtn">
-            <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l1.9 5.3L19 10l-5.1 1.7L12 17l-1.9-5.3L5 10l5.1-1.7z"/><path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8z"/></svg>
-            <span id="aiGenerateLabel" data-i18n="capGenerateBtn">اعمل الكابشنز تلقائي بالـ AI</span>
+        <!-- AUDIO SOURCE PICKER -->
+        <div id="audioSourceBlock" class="stack">
+          <button class="row" id="pickAudio" type="button">
+            <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2.5" width="6" height="12" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21.5M8.5 21.5h7"/></svg>
+            <span class="row-text">
+              <span class="row-label" data-i18n="audioLabel">التسجيل</span>
+              <span class="row-value" id="audioValue" data-i18n="audioEmpty">اضغط واختار تسجيل أو أكتر</span>
+            </span>
+            <span class="row-action" id="audioAction" data-i18n="pickAction">اختار</span>
           </button>
-          <p class="status-line" id="aiStatus" role="status" hidden></p>
-
-          <div class="cap-io-row">
-            <button type="button" class="tool-btn" id="importSrtBtn" data-i18n="capImportBtn">استيراد SRT / JSON</button>
-            <button type="button" class="tool-btn" id="importEnSrtBtn" data-i18n="capImportEnBtn">+ ترجمة إنجليزي SRT</button>
-            <button type="button" class="tool-btn" id="pasteCaptionsBtn" data-i18n="capPasteBtn">لصق SRT أو JSON</button>
-            <button type="button" class="tool-btn" id="copyPromptBtn" data-i18n="capCopyPromptBtn">نسخ برومبت ChatGPT/Gemini</button>
-            <button type="button" class="tool-btn" id="loadSampleBtn" data-i18n="capSampleBtn">جرّب بمثال</button>
-            <button type="button" class="tool-btn" id="exportSrtBtn" data-i18n="capExportSrtBtn">تحميل SRT</button>
-            <button type="button" class="tool-btn is-danger" id="clearCaptionsBtn" data-i18n="capClearBtn">مسح الكابشنز</button>
+          <div class="audio-tools">
+            <button type="button" class="link audio-tool-btn" id="pickFolder">
+              <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+              <span data-i18n="pickFolder">اختار مجلد كامل</span>
+            </button>
+            <button type="button" class="link audio-tool-btn" id="clearAudios" hidden data-i18n="clearAll">مسح الكل</button>
           </div>
-          <input type="file" id="srtInput" accept=".srt,.vtt,.json,.txt" hidden>
-          <input type="file" id="enSrtInput" accept=".srt,.vtt,.txt" hidden>
+          <input type="file" id="audioInput" accept="audio/*,.m4a,.mp3,.ogg,.opus,.amr,.wav,.aac,.wma,.flac,.webm" multiple hidden>
+          <input type="file" id="folderInput" webkitdirectory multiple hidden>
 
-          <div class="paste-box" id="pasteBox" hidden>
-            <label class="field">
-              <span class="field-label" data-i18n="capPasteTitle">لصق كابشنز (SRT أو JSON)</span>
-              <textarea id="pasteTextarea" rows="5" data-i18n-placeholder="capPastePlaceholder" placeholder="الصق هنا ملف SRT أو نتيجة الـ JSON…"></textarea>
-            </label>
-            <div class="paste-actions">
-              <button type="button" class="btn btn-primary" id="pasteApplyBtn" data-i18n="capPasteApply">تطبيق الكابشنز</button>
-              <button type="button" class="btn btn-quiet" id="pasteCancelBtn" data-i18n="cancel">إلغاء</button>
+          <div class="batch-box" id="batchBox" hidden>
+            <div class="batch-head">
+              <span class="field-label" id="batchCount"></span>
+              <small class="batch-note" data-i18n="batchAutoTitle">عنوان كل فيديو هيتاخد تلقائي من اسم الملف</small>
             </div>
+            <ul class="batch-list" id="batchList"></ul>
           </div>
+
+          <!-- BACKGROUND IMAGE ROW (Audio+Image mode only) -->
+          <div id="imageRowBlock" class="flat-divider">
+            <div class="row row-flat row-image" id="imageRow">
+              <canvas class="thumb" id="imageThumb" width="112" height="84" aria-hidden="true"></canvas>
+              <span class="row-text">
+                <span class="row-label" data-i18n="imageLabel">الصورة</span>
+                <span class="row-value" id="imageValue" data-i18n="imageNone">من غير صورة</span>
+              </span>
+              <span class="row-buttons">
+                <button type="button" class="link" id="pickImage" data-i18n="pickImage">اختار صورة</button>
+                <button type="button" class="link" id="cropImage" hidden data-i18n="cropImage">قصّ</button>
+                <button type="button" class="link" id="clearImage" hidden data-i18n="clearImage">شيلها</button>
+              </span>
+            </div>
+            <input type="file" id="imageInput" accept="image/*" hidden>
+          </div>
+
+          <details class="alt-pick">
+            <summary data-i18n="altPickSummary">الأسماء مش ظاهرة في شاشة اختيار الملفات؟</summary>
+            <p data-i18n="altPickBody">الشاشة دي بتاعة الموبايل نفسه، وبتطلع من غير أسماء في بعض موبايلات شاومي (HyperOS)، ومش من التطبيق. تقدر تستغنى عنها: افتح التسجيل من تطبيق التسجيلات أو مدير الملفات واضغط «مشاركة» واختار «صانع الفيديو»، وهيتفتح هنا جاهز. نفس الطريقة تنفع للصورة.</p>
+          </details>
         </div>
 
-        <!-- Caption Style Picker (6 visual preview cards) -->
-        <div class="field-group">
-          <span class="field-label" data-i18n="capStyleLabel">ستايل الكابشنز</span>
-          <div class="style-grid" id="captionStyleGrid" role="radiogroup"></div>
-        </div>
-
-        <!-- Highlight Color Picker -->
-        <div class="field-group" id="highlightColorGroup">
-          <div class="slider-head">
-            <span class="field-label" data-i18n="capHighlightColorLabel">لون الكلمة اللي بتتنطق</span>
-            <span class="color-hex" id="highlightHex">#F5C55A</span>
-          </div>
-          <div class="swatch-row" id="highlightSwatches">
-            <label class="custom-color" aria-label="اختيار لون مخصص">
-              <input type="color" id="highlightColorInput" value="#f5c55a">
-              <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.5a9.5 9.5 0 1 0 9.5 9.5c0-1.5-1.2-2.5-2.5-2.5h-2a1.5 1.5 0 0 1-1.5-1.5v-1A4.5 4.5 0 0 0 12 2.5z"/><circle cx="7.5" cy="11" r="1"/><circle cx="10" cy="7.5" r="1"/><circle cx="14.5" cy="7.5" r="1"/></svg>
-            </label>
-          </div>
-        </div>
-
-        <!-- Font pair & Visible Language -->
-        <div class="two-col">
-          <label class="field">
-            <span class="field-label" data-i18n="capFontLabel">الخطوط</span>
-            <select id="capFontOverride" class="select-input">
-              <option value="auto" data-i18n="capFontAuto">تلقائي حسب الستايل</option>
-              <option value="almarai-poppins" data-i18n="capFontAlmaraiPoppins">Almarai + Poppins</option>
-              <option value="amiri-playfair" data-i18n="capFontAmiriPlayfair">Amiri + Playfair</option>
-              <option value="scheherazade-playfair" data-i18n="capFontScheherazadePlayfair">Scheherazade + Playfair</option>
-            </select>
-          </label>
-          <label class="field">
-            <span class="field-label" data-i18n="capLangModeLabel">اللغة الظاهرة</span>
-            <select id="capLangMode" class="select-input">
-              <option value="both" data-i18n="capLangBoth">عربي + إنجليزي</option>
-              <option value="ar" data-i18n="capLangAr">عربي بس</option>
-              <option value="en" data-i18n="capLangEn">إنجليزي بس</option>
-            </select>
-          </label>
-        </div>
-
-        <!-- Size slider -->
-        <div class="slider-field">
-          <div class="slider-head">
-            <label for="capSizeSlider" class="field-label" data-i18n="capSizeLabel">حجم الخط</label>
-            <span class="slider-val" id="capSizeVal">100%</span>
-          </div>
-          <input type="range" id="capSizeSlider" min="65" max="155" step="5" value="100">
-        </div>
-
-        <!-- Quick Position Presets -->
-        <div class="field-group">
-          <span class="field-label" data-i18n="capPresetPosLabel">مكان سريع للكابشن</span>
-          <div class="preset-row" id="capPosPresets">
-            <button type="button" class="chip-btn" data-pos="bottom" data-i18n="posBottom">تحت</button>
-            <button type="button" class="chip-btn" data-pos="center" data-i18n="posCenter">في النص</button>
-            <button type="button" class="chip-btn" data-pos="top" data-i18n="posTop">فوق</button>
-            <button type="button" class="chip-btn" data-pos="right" data-i18n="posRight">يمين</button>
-            <button type="button" class="chip-btn" data-pos="left" data-i18n="posLeft">شمال</button>
-          </div>
-        </div>
-
-        <!-- Caption Cue Editor -->
-        <div class="field-group">
-          <div class="editor-head">
-            <span class="field-label" data-i18n="capEditorTitle">تعديل الكابشنز</span>
-            <button type="button" class="link" id="addCueBtn" data-i18n="capAddCue">+ أضف سطر جديد</button>
-          </div>
-          <p class="empty-note" id="capEmptyNote" data-i18n="capEmptyNote">لسا مفيش كابشنز. اضغط «اعمل الكابشنز تلقائي بالـ AI» أو استورد ملف SRT أو أضف سطر يدوي.</p>
-          <ul class="cue-list" id="cueList"></ul>
+        <!-- VIDEO SOURCE PICKER -->
+        <div id="videoSourceBlock" class="stack" hidden>
+          <button class="row" id="pickVideo" type="button">
+            <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="5" width="14" height="14" rx="2.5"/><path d="M16.5 10l5-3v10l-5-3z"/></svg>
+            <span class="row-text">
+              <span class="row-label" data-i18n="videoLabel">الفيديو</span>
+              <span class="row-value" id="videoValue" data-i18n="videoEmpty">اضغط واختار فيديو MP4 أو MOV</span>
+            </span>
+            <span class="row-action" id="videoAction" data-i18n="pickAction">اختار</span>
+          </button>
+          <input type="file" id="videoInput" accept="video/*,.mp4,.mov,.webm,.m4v" hidden>
         </div>
       </div>
-    </details>
+    </section>
 
-    <!-- STUDIO PANEL 3: BACKGROUND AUDIO MIXER -->
-    <details class="studio-card" id="bgAudioCard">
-      <summary class="studio-head">
-        <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18V6l11-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="16" r="2.5"/></svg>
-        <span class="studio-head-text">
-          <span class="studio-title" data-i18n="bgSectionTitle">صوت خلفي على الفيديو</span>
-          <span class="studio-sub" data-i18n="bgSectionSub">ارفع ملف صوت، تحكم في علوّه، وكرّره يكفي الفيديو</span>
-        </span>
-        <span class="studio-pill" id="bgAudioPill" data-i18n="capOff">مقفول</span>
-      </summary>
-      <div class="studio-body">
-        <div class="row bg-row">
-          <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18V6l11-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="16" r="2.5"/></svg>
-          <span class="row-text">
-            <span class="row-label" data-i18n="bgPickLabel">ملف الصوت الخلفي</span>
-            <span class="row-value" id="bgAudioValue" data-i18n="bgPickEmpty">اضغط واختار ملف صوت للخلفية (اختياري)</span>
-          </span>
-          <span class="row-buttons">
-            <button type="button" class="link" id="pickBgAudio" data-i18n="pickAction">اختار</button>
-            <button type="button" class="link" id="clearBgAudio" hidden data-i18n="clearImage">شيلها</button>
-          </span>
+    <!-- GROUP 2: PREVIEW -->
+    <section class="group-panel" id="groupPreview" aria-labelledby="groupPreviewHeading">
+      <h2 class="group-head" id="groupPreviewHeading">
+        <span class="group-badge" aria-hidden="true"></span>
+        <span data-i18n="groupPreview">المعاينة</span>
+      </h2>
+      <div class="group-body">
+        <!-- Live Preview -->
+        <figure class="preview" id="preview" data-shape="landscape">
+          <div class="pv pv-landscape"><canvas id="pvLandscape" width="640" height="360" aria-label="شكل الفيديو العرضي" role="img"></canvas></div>
+          <div class="pv pv-portrait"><canvas id="pvPortrait" width="270" height="480" aria-label="شكل الفيديو الطولي" role="img"></canvas></div>
+          <div class="pv pv-video" hidden><canvas id="pvVideo" width="480" height="854" aria-label="معاينة الفيديو" role="img"></canvas></div>
+          <figcaption id="previewNote" data-i18n="previewIdle">ده شكل الفيديو</figcaption>
+        </figure>
+
+        <!-- Live Preview Playback & Timeline Scrub Bar -->
+        <div class="player-bar" id="playerBar" hidden>
+          <button type="button" class="play-btn" id="playToggle" data-i18n-aria="playPreview" aria-label="تشغيل المعاينة">
+            <svg class="i i-play" viewBox="0 0 24 24" aria-hidden="true"><polygon points="6,4 20,12 6,20" fill="currentColor" stroke="none"/></svg>
+            <svg class="i i-pause" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1" fill="currentColor" stroke="none"/><rect x="14" y="4" width="4" height="16" rx="1" fill="currentColor" stroke="none"/></svg>
+          </button>
+          <div class="scrubber-wrap">
+            <div class="seg-track" id="segTrack" aria-hidden="true"></div>
+            <input type="range" id="playScrub" class="scrubber" min="0" max="100" step="0.05" value="0" aria-label="التحكم في وقت المعاينة">
+          </div>
+          <span class="time-readout" id="timeReadout">00:00 / 00:00</span>
         </div>
-        <input type="file" id="bgAudioInput" accept="audio/*,.mp3,.m4a,.wav,.ogg,.opus,.aac,.flac,.webm" hidden>
 
-        <p class="status-line" id="bgLoopNote" hidden></p>
-
-        <div id="bgControls" class="stack" hidden>
-          <div class="slider-field">
-            <div class="slider-head">
-              <label for="bgVolSlider" class="field-label" data-i18n="bgVolLabel">مستوى الصوت الخلفي</label>
-              <span class="slider-val" id="bgVolVal">20%</span>
+        <!-- Drag / Nudge position controls -->
+        <div class="move flat-divider" id="moveBox" hidden>
+          <div class="move-head">
+            <span class="field-label" id="moveLabel" data-i18n="moveLabel">مكان الكلام على الصورة</span>
+            <div class="move-target-seg" id="moveTargetSeg" hidden>
+              <button type="button" class="chip-btn is-on" data-move-target="caption" data-i18n="moveTargetCaption">الكابشن</button>
+              <button type="button" class="chip-btn" data-move-target="title" data-i18n="moveTargetTitle">العنوان</button>
             </div>
-            <input type="range" id="bgVolSlider" min="0" max="150" step="2" value="20">
           </div>
-
-          <div class="slider-field">
-            <div class="slider-head">
-              <label for="origVolSlider" class="field-label" data-i18n="origVolLabel">مستوى الصوت الأصلي</label>
-              <span class="slider-val" id="origVolVal">100%</span>
-            </div>
-            <input type="range" id="origVolSlider" min="0" max="150" step="5" value="100">
+          <div class="move-row" role="group" aria-labelledby="moveLabel">
+            <button type="button" class="move-btn" data-dx="0" data-dy="-1" data-i18n-aria="moveUp" aria-label="فوق">
+              <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+            </button>
+            <button type="button" class="move-btn" data-dx="0" data-dy="1" data-i18n-aria="moveDown" aria-label="تحت">
+              <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M19 12l-7 7-7-7"/></svg>
+            </button>
+            <button type="button" class="move-btn" data-dx="1" data-dy="0" data-i18n-aria="moveRight" aria-label="يمين">
+              <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5l7 7-7 7"/></svg>
+            </button>
+            <button type="button" class="move-btn" data-dx="-1" data-dy="0" data-i18n-aria="moveLeft" aria-label="شمال">
+              <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5M12 19l-7-7 7-7"/></svg>
+            </button>
+            <button type="button" class="link move-reset" id="resetPos" data-i18n="resetPos">رجّع مكانه</button>
           </div>
+        </div>
+      </div>
+    </section>
 
+    <!-- GROUP 3: TITLE & SHAPE -->
+    <section class="group-panel" id="groupTitleShape" aria-labelledby="groupTitleShapeHeading">
+      <h2 class="group-head" id="groupTitleShapeHeading">
+        <span class="group-badge" aria-hidden="true"></span>
+        <span id="groupTitleShapeText" data-i18n="groupTitleShape">العنوان والشكل</span>
+      </h2>
+      <div class="group-body">
+        <!-- LESSON TEXT (Audio+Image mode only) -->
+        <div id="textFieldsBlock" class="stack">
           <fieldset class="choice">
-            <legend data-i18n="bgShortLabel">لو الصوت الخلفي أقصر من الفيديو</legend>
+            <legend data-i18n="textModeLegend">الكلام اللي على الصورة</legend>
             <div class="seg seg-two" role="radiogroup">
-              <label><input type="radio" name="bgLoop" value="loop" checked><span><b data-i18n="bgLoopLabel">كرّره تلقائي (تمديد)</b><small data-i18n="bgLoopSub">يعيد نفسه لحد آخر الفيديو</small></span></label>
-              <label><input type="radio" name="bgLoop" value="once"><span><b data-i18n="bgOnceLabel">مرة واحدة بس</b><small data-i18n="bgOnceSub">يقف لما يخلص</small></span></label>
+              <label><input type="radio" name="textMode" value="both" checked><span><b data-i18n="textModeBoth">بالكلام</b><small data-i18n="textModeBothSub">العنوان واسم الشيخ</small></span></label>
+              <label><input type="radio" name="textMode" value="none"><span><b data-i18n="textModeNone">الصورة بس</b><small data-i18n="textModeNoneSub">من غير كلام</small></span></label>
             </div>
           </fieldset>
 
-          <label class="check-row">
-            <input type="checkbox" id="bgFadeOut" checked>
-            <span data-i18n="bgFadeLabel">تهدئة ناعمة في آخر ثانيتين (Fade out)</span>
+          <label class="field" id="titleField">
+            <span class="field-label" data-i18n="titleLabel">عنوان الدرس</span>
+            <input type="text" id="title" autocomplete="off" enterkeyhint="done" data-i18n-placeholder="titlePlaceholder" placeholder="مثلًا: شرح الأربعين النووية، الحديث الثالث">
+          </label>
+
+          <label class="field" id="nameField">
+            <span class="field-label"><span data-i18n="nameLabel">اسم الشيخ</span> <small data-i18n="nameSavedNote">(بيتحفظ لكل مرة)</small></span>
+            <input type="text" id="name" autocomplete="off" enterkeyhint="done" data-i18n-placeholder="namePlaceholder" placeholder="اكتب الاسم مرة واحدة">
           </label>
         </div>
+
+        <!-- VIDEO FORMAT / SHAPE -->
+        <fieldset class="choice" id="shapeChoiceAudio">
+          <legend data-i18n="shapeLegend">شكل الفيديو</legend>
+          <div class="seg seg-shape" role="radiogroup">
+            <label><input type="radio" name="shape" value="landscape" checked><span><b data-i18n="shapeLandscape">عرضي</b><small data-i18n="shapeLandscapeSub">يوتيوب وفيسبوك</small></span></label>
+            <label><input type="radio" name="shape" value="portrait"><span><b data-i18n="shapePortrait">طولي</b><small data-i18n="shapePortraitSub">تيك توك وإنستجرام</small></span></label>
+            <label><input type="radio" name="shape" value="both"><span><b data-i18n="shapeBoth">الاتنين</b><small data-i18n="shapeBothSub">فيديوهين</small></span></label>
+          </div>
+        </fieldset>
+
+        <fieldset class="choice" id="shapeChoiceVideo" hidden>
+          <legend class="sr-only" data-i18n="shapeLegend">شكل الفيديو</legend>
+          <div class="seg seg-shape" role="radiogroup">
+            <label><input type="radio" name="videoShape" value="original" checked><span><b data-i18n="shapeOriginal">الأصلي</b><small data-i18n="shapeOriginalSub">نفس مقاس الفيديو</small></span></label>
+            <label><input type="radio" name="videoShape" value="portrait"><span><b data-i18n="shapePortrait">طولي</b><small data-i18n="shapePortraitSub">تيك توك وإنستجرام</small></span></label>
+            <label><input type="radio" name="videoShape" value="landscape"><span><b data-i18n="shapeLandscape">عرضي</b><small data-i18n="shapeLandscapeSub">يوتيوب وفيسبوك</small></span></label>
+          </div>
+        </fieldset>
       </div>
-    </details>
+    </section>
+
+    <!-- GROUP 4: EXTRAS, OPTIONAL -->
+    <section class="group-panel" id="groupExtras" aria-labelledby="groupExtrasHeading">
+      <h2 class="group-head" id="groupExtrasHeading">
+        <span class="group-badge" aria-hidden="true"></span>
+        <span data-i18n="groupExtras">إضافات اختيارية</span>
+      </h2>
+      <div class="group-body tools-accordion">
+        <!-- STUDIO TOOL 1: TRIM & SPLIT TIMELINE -->
+        <details class="studio-card" id="trimCard" data-tool="trim" name="studio-tools" hidden>
+          <summary class="studio-head">
+            <span class="tool-tile" aria-hidden="true">
+              <svg class="i" viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><path d="M8.1 7.5L20 18M20 6L8.1 16.5"/></svg>
+            </span>
+            <span class="studio-head-text">
+              <span class="studio-head-top">
+                <span class="studio-title" data-i18n="trimSectionTitle">قص وتقطيع الفيديو</span>
+                <span class="studio-pill" id="trimPill">الأصلي</span>
+              </span>
+              <span class="studio-sub" data-i18n="trimSectionSub">اقطع من الأول أو الآخر، أو قسّم وشيل حتة من النص بسهولة</span>
+            </span>
+            <svg class="i studio-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+          </summary>
+          <div class="studio-body">
+            <div class="trim-controls">
+              <button type="button" class="tool-btn is-primary trim-split-main" id="splitHereBtn">
+                <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><path d="M8.1 7.5L20 18M20 6L8.1 16.5"/></svg>
+                <span data-i18n="trimSplitBtn">قسّم هنا (Split)</span>
+              </button>
+              <div class="trim-pair">
+                <button type="button" class="tool-btn" id="trimStartBtn" data-i18n="trimSetStartBtn">قص اللي قبله</button>
+                <button type="button" class="tool-btn" id="trimEndBtn" data-i18n="trimSetEndBtn">قص اللي بعده</button>
+              </div>
+              <div class="trim-pair trim-pair-quiet">
+                <button type="button" class="tool-btn is-quiet" id="trimUndoBtn" disabled data-i18n="trimUndoBtn">تراجع</button>
+                <button type="button" class="tool-btn is-quiet" id="trimResetBtn" disabled data-i18n="trimResetBtn">رجّع الأصل</button>
+              </div>
+            </div>
+
+            <div class="field-group flat-divider">
+              <span class="field-label" data-i18n="trimSegmentsTitle">مقاطع الفيديو الحالية</span>
+              <ul class="seg-list" id="segList"></ul>
+            </div>
+
+            <fieldset class="choice flat-divider">
+              <legend data-i18n="trimTransLabel">الانتقال بين المقاطع</legend>
+              <div class="seg seg-two" role="radiogroup">
+                <label><input type="radio" name="cutTransition" value="fade" checked><span><b data-i18n="trimTransFade">Fade بسيط</b><small data-i18n="trimTransFadeSub">انتقال ناعم بدون إحساس بالقطع</small></span></label>
+                <label><input type="radio" name="cutTransition" value="jump"><span><b data-i18n="trimTransJump">Jump Cut</b><small data-i18n="trimTransJumpSub">قطع مباشر سريع</small></span></label>
+              </div>
+            </fieldset>
+          </div>
+        </details>
+
+        <!-- STUDIO TOOL 2: AUTOMATED CAPTIONS -->
+        <details class="studio-card" id="captionsCard" data-tool="captions" name="studio-tools">
+          <summary class="studio-head">
+            <span class="tool-tile" aria-hidden="true">
+              <svg class="i" viewBox="0 0 24 24"><rect x="2.5" y="4.5" width="19" height="15" rx="2.5"/><path d="M6.5 11.5h5M13.5 11.5h4M6.5 15h8"/></svg>
+            </span>
+            <span class="studio-head-text">
+              <span class="studio-head-top">
+                <span class="studio-title" data-i18n="capSectionTitle">الكابشنز والترجمة التلقائية</span>
+                <span class="studio-pill" id="captionsPill" data-i18n="capOff">مقفول</span>
+              </span>
+              <span class="studio-sub" data-i18n="capSectionSub">تشكيل عربي + ترجمة إنجليزي + تمييز الكلمة</span>
+            </span>
+            <svg class="i studio-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+          </summary>
+          <div class="studio-body">
+            <!-- Sub-block 1: Make captions -->
+            <div class="cap-subblock" id="capMakeBlock">
+              <h3 class="sub-head" data-i18n="capSubMake">اعمل الكابشنز</h3>
+
+              <div class="toggle-row">
+                <span class="field-label" data-i18n="capEnableLabel">تفعيل الكابشنز</span>
+                <div class="seg seg-two seg-compact" role="radiogroup">
+                  <label><input type="radio" name="captionsEnabled" value="off" checked><span data-i18n="capOff">مقفول</span></label>
+                  <label><input type="radio" name="captionsEnabled" value="on"><span data-i18n="capOn">شغّال</span></label>
+                </div>
+              </div>
+
+              <div class="ai-grid">
+                <label class="field">
+                  <span class="field-label" data-i18n="capProviderLabel">مزوّد الـ AI</span>
+                  <select id="aiProvider" class="select-input">
+                    <option value="gemini" data-i18n="providerGemini">Gemini — مجاني</option>
+                    <option value="groq" data-i18n="providerGroq">Groq (Whisper) — مجاني</option>
+                    <option value="openai" data-i18n="providerOpenai">OpenAI (GPT-6 Luna)</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span class="field-label" data-i18n="capApiKeyLabel">مفتاح الـ API</span>
+                  <div class="key-wrap">
+                    <input type="password" id="aiApiKey" autocomplete="off" spellcheck="false" data-i18n-placeholder="capApiKeyPlaceholder" placeholder="الصق المفتاح هنا (بيتحفظ على جهازك بس)">
+                    <button type="button" class="icon-btn" id="toggleKeyVis" data-i18n-aria="toggleKeyAria" aria-label="إظهار أو إخفاء المفتاح">
+                      <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6z"/><circle cx="12" cy="12" r="2.5"/></svg>
+                    </button>
+                  </div>
+                </label>
+              </div>
+
+              <details class="alt-pick key-help">
+                <summary data-i18n="capKeyHelpSummary">إزاي تجيب مفتاح مجاني في دقيقة؟</summary>
+                <p id="capKeyHelpBody" data-i18n="capKeyHelpBody">١. Gemini (مجاني): افتح aistudio.google.com واضغط Get API key.</p>
+              </details>
+
+              <button type="button" class="btn btn-primary ai-gen-btn" id="aiGenerateBtn">
+                <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l1.9 5.3L19 10l-5.1 1.7L12 17l-1.9-5.3L5 10l5.1-1.7z"/><path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8z"/></svg>
+                <span id="aiGenerateLabel" data-i18n="capGenerateBtn">اعمل الكابشنز تلقائي بالـ AI</span>
+              </button>
+              <p class="status-line" id="aiStatus" role="status" hidden></p>
+              <p class="status-line is-warn" id="aiWarning" role="alert" hidden></p>
+
+              <details class="alt-pick cap-other-ways" id="capOtherWays">
+                <summary data-i18n="capOtherWays">طرق تانية</summary>
+                <div class="cap-other-body">
+                  <div class="cap-io-row">
+                    <button type="button" class="tool-btn" id="importSrtBtn" data-i18n="capImportBtn">استيراد SRT / JSON</button>
+                    <button type="button" class="tool-btn" id="importEnSrtBtn" data-i18n="capImportEnBtn">+ ترجمة إنجليزي SRT</button>
+                    <button type="button" class="tool-btn" id="pasteCaptionsBtn" data-i18n="capPasteBtn">لصق SRT أو JSON</button>
+                    <button type="button" class="tool-btn" id="copyPromptBtn" data-i18n="capCopyPromptBtn">نسخ برومبت ChatGPT/Gemini</button>
+                    <button type="button" class="tool-btn" id="loadSampleBtn" data-i18n="capSampleBtn">جرّب بمثال</button>
+                    <button type="button" class="tool-btn" id="exportSrtBtn" data-i18n="capExportSrtBtn">تحميل SRT</button>
+                  </div>
+                  <input type="file" id="srtInput" accept=".srt,.vtt,.json,.txt" hidden>
+                  <input type="file" id="enSrtInput" accept=".srt,.vtt,.txt" hidden>
+
+                  <div class="paste-box" id="pasteBox" hidden>
+                    <label class="field">
+                      <span class="field-label" data-i18n="capPasteTitle">لصق كابشنز (SRT أو JSON)</span>
+                      <textarea id="pasteTextarea" rows="5" data-i18n-placeholder="capPastePlaceholder" placeholder="الصق هنا ملف SRT أو نتيجة الـ JSON…"></textarea>
+                    </label>
+                    <div class="paste-actions">
+                      <button type="button" class="btn btn-primary" id="pasteApplyBtn" data-i18n="capPasteApply">تطبيق الكابشنز</button>
+                      <button type="button" class="btn btn-quiet" id="pasteCancelBtn" data-i18n="cancel">إلغاء</button>
+                    </div>
+                  </div>
+                </div>
+              </details>
+            </div>
+
+            <!-- Sub-block 2: Style -->
+            <div class="cap-subblock flat-divider" id="capStyleBlock">
+              <h3 class="sub-head" data-i18n="capSubStyle">الشكل والخط</h3>
+
+              <!-- Caption Style Picker (6 visual preview cards) -->
+              <div class="field-group">
+                <span class="field-label" data-i18n="capStyleLabel">ستايل الكابشنز</span>
+                <div class="style-grid" id="captionStyleGrid" role="radiogroup"></div>
+              </div>
+
+              <!-- Highlight Color Picker -->
+              <div class="field-group" id="highlightColorGroup">
+                <div class="slider-head">
+                  <span class="field-label" data-i18n="capHighlightColorLabel">لون الكلمة اللي بتتنطق</span>
+                  <span class="color-hex" id="highlightHex">#F5C55A</span>
+                </div>
+                <div class="swatch-row" id="highlightSwatches">
+                  <label class="custom-color" aria-label="اختيار لون مخصص">
+                    <input type="color" id="highlightColorInput" value="#f5c55a">
+                    <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.5a9.5 9.5 0 1 0 9.5 9.5c0-1.5-1.2-2.5-2.5-2.5h-2a1.5 1.5 0 0 1-1.5-1.5v-1A4.5 4.5 0 0 0 12 2.5z"/><circle cx="7.5" cy="11" r="1"/><circle cx="10" cy="7.5" r="1"/><circle cx="14.5" cy="7.5" r="1"/></svg>
+                  </label>
+                </div>
+              </div>
+
+              <!-- Font pair & Visible Language -->
+              <div class="two-col">
+                <label class="field">
+                  <span class="field-label" data-i18n="capFontLabel">الخطوط</span>
+                  <select id="capFontOverride" class="select-input">
+                    <option value="auto" data-i18n="capFontAuto">تلقائي حسب الستايل</option>
+                    <option value="almarai-poppins" data-i18n="capFontAlmaraiPoppins">Almarai + Poppins</option>
+                    <option value="amiri-playfair" data-i18n="capFontAmiriPlayfair">Amiri + Playfair</option>
+                    <option value="scheherazade-playfair" data-i18n="capFontScheherazadePlayfair">Scheherazade + Playfair</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span class="field-label" data-i18n="capLangModeLabel">اللغة الظاهرة</span>
+                  <select id="capLangMode" class="select-input">
+                    <option value="both" data-i18n="capLangBoth">عربي + إنجليزي</option>
+                    <option value="ar" data-i18n="capLangAr">عربي بس</option>
+                    <option value="en" data-i18n="capLangEn">إنجليزي بس</option>
+                  </select>
+                </label>
+              </div>
+
+              <!-- Size slider -->
+              <div class="slider-field">
+                <div class="slider-head">
+                  <label for="capSizeSlider" class="field-label" data-i18n="capSizeLabel">حجم الخط</label>
+                  <span class="slider-val" id="capSizeVal">100%</span>
+                </div>
+                <input type="range" id="capSizeSlider" min="65" max="155" step="5" value="100">
+              </div>
+
+              <!-- Quick Position Presets -->
+              <div class="field-group">
+                <span class="field-label" data-i18n="capPresetPosLabel">مكان سريع للكابشن</span>
+                <div class="preset-row" id="capPosPresets">
+                  <button type="button" class="chip-btn" data-pos="bottom" data-i18n="posBottom">تحت</button>
+                  <button type="button" class="chip-btn" data-pos="center" data-i18n="posCenter">في النص</button>
+                  <button type="button" class="chip-btn" data-pos="top" data-i18n="posTop">فوق</button>
+                  <button type="button" class="chip-btn" data-pos="right" data-i18n="posRight">يمين</button>
+                  <button type="button" class="chip-btn" data-pos="left" data-i18n="posLeft">شمال</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Sub-block 3: Check the text -->
+            <div class="cap-subblock flat-divider" id="capTextBlock">
+              <div class="editor-head">
+                <h3 class="sub-head" data-i18n="capSubText">راجع الكلام</h3>
+                <button type="button" class="link" id="addCueBtn" data-i18n="capAddCue">+ أضف سطر جديد</button>
+              </div>
+              <p class="sample-notice" id="capSampleNotice" hidden data-i18n="capSampleBadge">مثال للتجربة — مش هيتصدر في الفيديو</p>
+              <p class="empty-note" id="capEmptyNote" data-i18n="capEmptyNote">لسا مفيش كابشنز. اضغط «اعمل الكابشنز تلقائي بالـ AI» أو استورد ملف SRT أو أضف سطر يدوي.</p>
+              <ul class="cue-list" id="cueList"></ul>
+              <div class="cap-danger-zone flat-divider" id="capDangerZone">
+                <button type="button" class="tool-btn is-danger cap-clear-btn" id="clearCaptionsBtn" data-i18n="capClearAllBtn">مسح كل الكابشنز</button>
+              </div>
+            </div>
+          </div>
+        </details>
+
+        <p class="batch-cap-note" id="batchCapNote" hidden data-i18n="capBatchNote">الكابشنز بتشتغل على ملف واحد في المرة الواحدة.</p>
+
+        <!-- STUDIO TOOL 3: BACKGROUND AUDIO MIXER -->
+        <details class="studio-card" id="bgAudioCard" data-tool="sound" name="studio-tools">
+          <summary class="studio-head">
+            <span class="tool-tile" aria-hidden="true">
+              <svg class="i" viewBox="0 0 24 24"><path d="M9 18V6l11-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="16" r="2.5"/></svg>
+            </span>
+            <span class="studio-head-text">
+              <span class="studio-head-top">
+                <span class="studio-title" data-i18n="bgSectionTitle">صوت خلفي على الفيديو</span>
+                <span class="studio-pill" id="bgAudioPill" data-i18n="capOff">مقفول</span>
+              </span>
+              <span class="studio-sub" data-i18n="bgSectionSub">ارفع ملف صوت، تحكم في علوّه، وكرّره يكفي الفيديو</span>
+            </span>
+            <svg class="i studio-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+          </summary>
+          <div class="studio-body">
+            <div class="row row-flat bg-row">
+              <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18V6l11-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="16" r="2.5"/></svg>
+              <span class="row-text">
+                <span class="row-label" data-i18n="bgPickLabel">ملف الصوت الخلفي</span>
+                <span class="row-value" id="bgAudioValue" data-i18n="bgPickEmpty">اضغط واختار ملف صوت للخلفية (اختياري)</span>
+              </span>
+              <span class="row-buttons">
+                <button type="button" class="link" id="pickBgAudio" data-i18n="pickAction">اختار</button>
+                <button type="button" class="link" id="clearBgAudio" hidden data-i18n="clearImage">شيلها</button>
+              </span>
+            </div>
+            <input type="file" id="bgAudioInput" accept="audio/*,.mp3,.m4a,.wav,.ogg,.opus,.aac,.flac,.webm" hidden>
+
+            <p class="status-line" id="bgLoopNote" hidden></p>
+
+            <div id="bgControls" class="stack flat-divider" hidden>
+              <div class="slider-field">
+                <div class="slider-head">
+                  <label for="bgVolSlider" class="field-label" data-i18n="bgVolLabel">مستوى الصوت الخلفي</label>
+                  <span class="slider-val" id="bgVolVal">20%</span>
+                </div>
+                <input type="range" id="bgVolSlider" min="0" max="150" step="2" value="20">
+              </div>
+
+              <div class="slider-field">
+                <div class="slider-head">
+                  <label for="origVolSlider" class="field-label" data-i18n="origVolLabel">مستوى الصوت الأصلي</label>
+                  <span class="slider-val" id="origVolVal">100%</span>
+                </div>
+                <input type="range" id="origVolSlider" min="0" max="150" step="5" value="100">
+              </div>
+
+              <fieldset class="choice">
+                <legend data-i18n="bgShortLabel">لو الصوت الخلفي أقصر من الفيديو</legend>
+                <div class="seg seg-two" role="radiogroup">
+                  <label><input type="radio" name="bgLoop" value="loop" checked><span><b data-i18n="bgLoopLabel">كرّره تلقائي (تمديد)</b><small data-i18n="bgLoopSub">يعيد نفسه لحد آخر الفيديو</small></span></label>
+                  <label><input type="radio" name="bgLoop" value="once"><span><b data-i18n="bgOnceLabel">مرة واحدة بس</b><small data-i18n="bgOnceSub">يقف لما يخلص</small></span></label>
+                </div>
+              </fieldset>
+
+              <label class="check-row">
+                <input type="checkbox" id="bgFadeOut" checked>
+                <span data-i18n="bgFadeLabel">تهدئة ناعمة في آخر ثانيتين (Fade out)</span>
+              </label>
+            </div>
+          </div>
+        </details>
+      </div>
+    </section>
 
     <p class="hint" id="formHint" role="status"></p>
 
@@ -464,7 +539,7 @@
   </section>
 
   <!-- WORKING -->
-  <section id="workView" class="view" hidden aria-label="جاري عمل الفيديو">
+  <section id="workView" class="view narrow-view" hidden aria-label="جاري عمل الفيديو">
     <h2 class="view-title" id="workTitle" data-i18n="workingTitle">بنعمل الفيديو…</h2>
     <p class="work-sub" id="batchStatus" hidden></p>
     <div class="lattice" id="lattice" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="التقدم"></div>
@@ -477,7 +552,7 @@
   </section>
 
   <!-- DONE -->
-  <section id="doneView" class="view" hidden aria-label="الفيديو جاهز">
+  <section id="doneView" class="view narrow-view" hidden aria-label="الفيديو جاهز">
     <h2 class="view-title" id="doneTitle" data-i18n="doneTitleSingle">الفيديو جاهز</h2>
     <button type="button" class="btn btn-primary" id="saveAllBtn" hidden data-i18n="saveAll">حفظ كل الفيديوهات</button>
     <div id="results" class="results"></div>
@@ -486,7 +561,7 @@
   </section>
 
   <!-- ERROR -->
-  <section id="errorView" class="view" hidden aria-label="حصلت مشكلة">
+  <section id="errorView" class="view narrow-view" hidden aria-label="حصلت مشكلة">
     <h2 class="view-title" data-i18n="errorTitle">الفيديو ماتعملش</h2>
     <p class="error-text" id="errorText"></p>
     <button type="button" class="btn btn-quiet" id="retryBtn" data-i18n="retry">ارجع وجرّب تاني</button>

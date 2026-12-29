@@ -462,7 +462,7 @@ export async function makeVideos(audio, frames, title, onStage, { onResult, allo
 }
 
 /**
- * Extract lightweight speech audio (16kHz mono MP3/AAC) from any audio or video file,
+ * Extract lightweight speech audio (16kHz mono AAC) from any audio or video file,
  * optionally applying timeline cut segments so AI captions match the edited timeline.
  */
 export async function extractSpeechAudio(mediaFile, segments = null) {
@@ -476,12 +476,17 @@ export async function extractSpeechAudio(mediaFile, segments = null) {
   try {
     const segs = Array.isArray(segments) && segments.length ? segments : null;
     let args;
-    if (segs && (segs.length > 1 || segs[0].srcStart > 0.05)) {
-      const filters = segs.map((s, i) =>
-        `[0:a]atrim=start=${s.srcStart.toFixed(3)}:end=${s.srcEnd.toFixed(3)},asetpts=PTS-STARTPTS[a${i}]`
-      );
-      const concatIn = segs.map((_, i) => `[a${i}]`).join("");
-      const fc = `${filters.join(";")};${concatIn}concat=n=${segs.length}:v=0:a=1[aout]`;
+    if (segs) {
+      let fc;
+      if (segs.length === 1) {
+        fc = `[0:a]atrim=start=${segs[0].srcStart.toFixed(3)}:end=${segs[0].srcEnd.toFixed(3)},asetpts=PTS-STARTPTS[aout]`;
+      } else {
+        const filters = segs.map((s, i) =>
+          `[0:a]atrim=start=${s.srcStart.toFixed(3)}:end=${s.srcEnd.toFixed(3)},asetpts=PTS-STARTPTS[a${i}]`
+        );
+        const concatIn = segs.map((_, i) => `[a${i}]`).join("");
+        fc = `${filters.join(";")};${concatIn}concat=n=${segs.length}:v=0:a=1[aout]`;
+      }
       args = [
         "-hide_banner", "-loglevel", "warning",
         "-i", staged.path,
@@ -508,6 +513,73 @@ export async function extractSpeechAudio(mediaFile, segments = null) {
     if (staged.memPath) await inst.deleteFile(staged.memPath).catch(() => {});
     await inst.unmount(inDir).catch(() => {});
     await inst.deleteDir(inDir).catch(() => {});
+    await inst.deleteDir(work).catch(() => {});
+    releaseWorker(inst);
+  }
+}
+
+/**
+ * Slice an extracted speech audio file into fixed-duration chunks via stream copy
+ * (-ss / -t -c copy) so long 30-90 min lessons transcribe reliably without truncation.
+ */
+export async function sliceAudioChunks(audioBlob, totalDurationSec = 0, chunkSec = 480) {
+  const inst = await acquireWorker();
+  const job = `slice_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const work = `/w_${job}`;
+  const inPath = `${work}/speech.m4a`;
+  await inst.createDir(work);
+  try {
+    const srcBytes = new Uint8Array(await audioBlob.arrayBuffer());
+    await inst.writeFile(inPath, srcBytes);
+    let dur = Number(totalDurationSec) || 0;
+    if (dur <= 0) {
+      const probe = parseProbe((await run(inst, ["-hide_banner", "-i", inPath], { probe: true })).log);
+      dur = probe.duration || 0;
+    }
+    if (dur <= chunkSec) {
+      return [{ blob: audioBlob, offsetSec: 0, index: 1, total: 1 }];
+    }
+    const total = Math.ceil(dur / chunkSec);
+    const chunks = [];
+    for (let i = 0; i < total; i++) {
+      const offsetSec = i * chunkSec;
+      const segDur = Math.min(chunkSec, dur - offsetSec);
+      if (segDur < 0.1) break;
+      const outPath = `${work}/chunk_${i}.m4a`;
+      try {
+        let r = await run(inst, [
+          "-hide_banner", "-loglevel", "warning",
+          "-ss", offsetSec.toFixed(3),
+          "-t", segDur.toFixed(3),
+          "-i", inPath,
+          "-c", "copy",
+          outPath,
+        ]);
+        if (r.code !== 0) {
+          r = await run(inst, [
+            "-hide_banner", "-loglevel", "warning",
+            "-ss", offsetSec.toFixed(3),
+            "-t", segDur.toFixed(3),
+            "-i", inPath,
+            "-vn", "-ac", "1", "-ar", "16000", "-c:a", "aac", "-aac_coder", "fast", "-b:a", "48k",
+            outPath,
+          ]);
+        }
+        if (r.code !== 0) throw new EngineError("audio-failed", r.log);
+        const bytes = await inst.readFile(outPath);
+        chunks.push({
+          blob: new File([bytes], `chunk_${i + 1}.m4a`, { type: "audio/mp4" }),
+          offsetSec,
+          index: i + 1,
+          total,
+        });
+      } finally {
+        await inst.deleteFile(outPath).catch(() => {});
+      }
+    }
+    return chunks;
+  } finally {
+    await inst.deleteFile(inPath).catch(() => {});
     await inst.deleteDir(work).catch(() => {});
     releaseWorker(inst);
   }
