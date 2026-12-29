@@ -601,6 +601,7 @@ export async function prepareStudioAudio({
   bgFile = null,
   bgVolume = 0.2,
   bgLoop = true,
+  bgStart = 0,
   bgFadeOut = true,
   targetDuration = 0,
   onStage = null,
@@ -640,7 +641,8 @@ export async function prepareStudioAudio({
     const outDur = Math.max(0.2, editedDur || targetDuration || srcDur);
 
     const useOrig = probe.hasAudio && origVolume > 0.001;
-    const useBg = Boolean(bgFile) && bgVolume > 0.001;
+    const bgOffset = Math.max(0, Number(bgStart) || 0);
+    const useBg = Boolean(bgFile) && bgVolume > 0.001 && bgOffset < outDur;
 
     if (useBg) {
       stagedBg = await stageAudio(inst, bgFile, work, inDir2, null);
@@ -707,25 +709,27 @@ export async function prepareStudioAudio({
       }
     }
 
-    // Build background audio filter chain (trim to outDur + volume + optional 2s fade-out)
+    // Place the background track on the edited clock and preserve the full output duration.
     if (useBg) {
+      const bgDur = outDur - bgOffset;
       const bgChain = [
-        `atrim=start=0:end=${outDur.toFixed(3)}`,
+        `atrim=start=0:end=${bgDur.toFixed(3)}`,
         "asetpts=PTS-STARTPTS",
         "aformat=sample_rates=44100:channel_layouts=stereo",
         `volume=${bgVolume.toFixed(3)}`,
       ];
-      if (bgFadeOut && outDur > 2.6) {
-        const fadeStart = Math.max(0, outDur - 2.0);
+      if (bgFadeOut && bgDur > 2.6) {
+        const fadeStart = bgDur - 2;
         bgChain.push(`afade=t=out:st=${fadeStart.toFixed(3)}:d=2.0`);
       }
+      if (bgOffset > 0) bgChain.push(`adelay=${Math.round(bgOffset * 1000)}:all=1`);
       filters.push(`[${bgInputIdx}:a]${bgChain.join(",")}[abg]`);
     }
 
     let finalMap;
     if (useOrig && useBg) {
       // normalize=0 preserves exact user volume sliders instead of halving both tracks
-      filters.push("[aorig][abg]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]");
+      filters.push("[aorig][abg]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0[aout]");
       finalMap = "[aout]";
     } else if (useOrig) {
       finalMap = "[aorig]";
@@ -736,8 +740,8 @@ export async function prepareStudioAudio({
     const runMix = (fc) => run(inst, [
       "-hide_banner", "-loglevel", "warning", "-stats",
       ...inputs,
-      "-filter_complex", fc,
-      "-map", finalMap,
+      "-filter_complex", `${fc};${finalMap}apad[padded]`,
+      "-map", "[padded]",
       "-vn",
       "-t", outDur.toFixed(3),
       "-c:a", "aac", "-aac_coder", "fast",
@@ -762,6 +766,40 @@ export async function prepareStudioAudio({
     await inst.deleteDir(inDir1).catch(() => {});
     await inst.unmount(inDir2).catch(() => {});
     await inst.deleteDir(inDir2).catch(() => {});
+    await inst.deleteDir(work).catch(() => {});
+    releaseWorker(inst);
+  }
+}
+
+// Used only when native preview cannot open the input's video track.
+export async function makeBrowserVideo(file, signal) {
+  await load();
+  if (signal?.aborted) throw new Error("cancelled");
+  const inst = await acquireWorker();
+  const job = `compatible_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const work = `/w_${job}`;
+  const inDir = `/in_${job}`;
+  const out = `${work}/preview.mp4`;
+  let staged;
+  try {
+    await inst.createDir(work);
+    staged = await stageAudio(inst, file, work, inDir, null);
+    const result = await run(inst, [
+      "-hide_banner", "-loglevel", "warning",
+      "-i", staged.path, "-map", "0:v:0", "-map", "0:a:0?",
+      "-vf", "scale=1080:1080:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",
+      "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20", "-pix_fmt", "yuv420p",
+      "-c:a", "aac", "-movflags", "+faststart",
+      out,
+    ]);
+    if (result.code !== 0) throw new EngineError("video-load-failed", result.log);
+    if (signal?.aborted) throw new Error("cancelled");
+    return new File([await inst.readFile(out)], "compatible.mp4", { type: "video/mp4" });
+  } finally {
+    await inst.deleteFile(out).catch(() => {});
+    if (staged?.memPath) await inst.deleteFile(staged.memPath).catch(() => {});
+    await inst.unmount(inDir).catch(() => {});
+    await inst.deleteDir(inDir).catch(() => {});
     await inst.deleteDir(work).catch(() => {});
     releaseWorker(inst);
   }

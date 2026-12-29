@@ -126,6 +126,7 @@
             <span class="row-action" id="videoAction" data-i18n="pickAction">اختار</span>
           </button>
           <input type="file" id="videoInput" accept="video/*,.mp4,.mov,.webm,.m4v" hidden>
+          <p class="status-line" id="videoStatus" role="status" hidden></p>
         </div>
       </div>
     </section>
@@ -141,7 +142,10 @@
         <figure class="preview" id="preview" data-shape="landscape">
           <div class="pv pv-landscape"><canvas id="pvLandscape" width="640" height="360" aria-label="شكل الفيديو العرضي" role="img"></canvas></div>
           <div class="pv pv-portrait"><canvas id="pvPortrait" width="270" height="480" aria-label="شكل الفيديو الطولي" role="img"></canvas></div>
-          <div class="pv pv-video" hidden><canvas id="pvVideo" width="480" height="854" aria-label="معاينة الفيديو" role="img"></canvas></div>
+          <div class="pv pv-video" hidden>
+            <video id="previewVideo" playsinline preload="auto" aria-hidden="true"></video>
+            <canvas id="pvVideo" width="480" height="854" aria-label="معاينة الفيديو" role="img"></canvas>
+          </div>
           <figcaption id="previewNote" data-i18n="previewIdle">ده شكل الفيديو</figcaption>
         </figure>
 
@@ -152,11 +156,45 @@
             <svg class="i i-pause" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1" fill="currentColor" stroke="none"/><rect x="14" y="4" width="4" height="16" rx="1" fill="currentColor" stroke="none"/></svg>
           </button>
           <div class="scrubber-wrap">
-            <div class="seg-track" id="segTrack" aria-hidden="true"></div>
             <input type="range" id="playScrub" class="scrubber" min="0" max="100" step="0.05" value="0" aria-label="التحكم في وقت المعاينة">
           </div>
           <span class="time-readout" id="timeReadout">00:00 / 00:00</span>
         </div>
+
+        <section class="edit-timeline" id="editTimeline" aria-labelledby="timelineHeading" hidden>
+          <div class="timeline-toolbar">
+            <h3 id="timelineHeading" data-i18n="timelineHeading">الخط الزمني</h3>
+            <div class="timeline-actions">
+              <button type="button" class="chip-btn" id="timelineSplit" data-i18n="timelineSplit">قسّم</button>
+              <button type="button" class="chip-btn" id="timelineRemove" data-i18n="trimDeleteSeg" disabled>احذف المقطع</button>
+              <button type="button" class="chip-btn" id="timelineUndo" data-i18n="trimUndoBtn" disabled>تراجع</button>
+            </div>
+          </div>
+          <div class="timeline-tracks">
+            <div class="timeline-labels">
+              <span></span>
+              <span id="timelineMainLabel" class="track-main" data-i18n="timelineVideo">الفيديو</span>
+              <span class="track-sound" data-i18n="timelineSound">الصوت</span>
+              <span class="track-captions" data-i18n="timelineCaptions">الكابشنز</span>
+            </div>
+            <div class="timeline-scroll" id="timelineScroll" dir="ltr">
+              <div class="timeline-sheet" id="timelineSheet">
+                <div class="timeline-ruler" id="timelineRuler" aria-hidden="true"></div>
+                <div class="timeline-lane track-main" id="timelineMain"></div>
+                <div class="timeline-lane track-sound" id="timelineSound"></div>
+                <div class="timeline-lane track-captions" id="timelineCaptions"></div>
+                <i class="timeline-playhead" id="timelinePlayhead" aria-hidden="true"></i>
+              </div>
+            </div>
+          </div>
+          <div class="timeline-footer">
+            <p data-i18n="timelineTip">اضغط لتغيير الوقت. اسحب المقاطع لترتيبها، أو اسحب الصوت والكابشنز لتغيير توقيتها.</p>
+            <label class="timeline-zoom">
+              <span data-i18n="timelineZoom">مقياس الوقت</span>
+              <input type="range" id="timelineZoom" min="0" max="5" value="0" step="1">
+            </label>
+          </div>
+        </section>
 
         <!-- Drag / Nudge position controls -->
         <div class="move flat-divider" id="moveBox" hidden>
@@ -165,7 +203,22 @@
             <div class="move-target-seg" id="moveTargetSeg" hidden>
               <button type="button" class="chip-btn is-on" data-move-target="caption" data-i18n="moveTargetCaption">الكابشن</button>
               <button type="button" class="chip-btn" data-move-target="title" data-i18n="moveTargetTitle">العنوان</button>
+              <button type="button" class="chip-btn" data-move-target="media" data-i18n="moveTargetMedia">الصورة</button>
             </div>
+          </div>
+          <div class="framing-controls" id="framingControls" hidden>
+            <div class="framing-row">
+              <div class="framing-fit" role="group" data-i18n-aria="moveMediaLabel">
+                <button type="button" class="chip-btn" id="frameContain" data-i18n="frameContain">الصورة كاملة</button>
+                <button type="button" class="chip-btn" id="frameCover" data-i18n="frameCover">ملء الكادر</button>
+              </div>
+              <button type="button" class="chip-btn" id="frameShapeSwitch" hidden></button>
+            </div>
+            <label class="frame-zoom" for="frameZoom">
+              <span data-i18n="frameZoom">الزوم</span>
+              <input type="range" id="frameZoom" min="-100" max="100" value="0" step="1" dir="ltr">
+              <output id="frameZoomValue">100%</output>
+            </label>
           </div>
           <div class="move-row" role="group" aria-labelledby="moveLabel">
             <button type="button" class="move-btn" data-dx="0" data-dy="-1" data-i18n-aria="moveUp" aria-label="فوق">

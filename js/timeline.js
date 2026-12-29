@@ -88,7 +88,7 @@ export function mapEditedToSource(tl, editTime) {
   const t = Math.max(0, Math.min(editTime, ranges[ranges.length - 1].editEnd));
   let hit = ranges[ranges.length - 1];
   for (const r of ranges) {
-    if (t <= r.editEnd + 0.0005) {
+    if (t < r.editEnd) {
       hit = r;
       break;
     }
@@ -184,6 +184,14 @@ export function deleteSegment(tl, index) {
   return { ok: true, cutStart: r.editStart, cutEnd: r.editEnd };
 }
 
+export function moveSegment(tl, from, to) {
+  if (from === to || !tl.segments[from] || !tl.segments[to]) return false;
+  pushUndo(tl);
+  const [segment] = tl.segments.splice(from, 1);
+  tl.segments.splice(to, 0, segment);
+  return true;
+}
+
 /**
  * Adjust a segment's srcStart or srcEnd directly (e.g. from numeric inputs or trim handles).
  */
@@ -204,7 +212,7 @@ function cloneCue(c) {
   };
 }
 
-function shiftCue(c, delta) {
+export function shiftCue(c, delta) {
   return {
     ...c,
     start: +(c.start + delta).toFixed(3),
@@ -216,6 +224,20 @@ function shiftCue(c, delta) {
       ? c.enWords.map((w) => ({ ...w, start: +(w.start + delta).toFixed(3), end: +(w.end + delta).toFixed(3) }))
       : c.enWords,
   };
+}
+
+export function moveCuesWithSegments(cues, before, after) {
+  const starts = new Map(after.map((r) => [r.id, r.editStart]));
+  const duration = after.at(-1)?.editEnd ?? 0;
+  const shifts = new Map();
+  const moved = cues.map((cue) => {
+    const clip = before.find((r) => cue.start >= r.editStart && cue.start < r.editEnd);
+    if (!clip) return cloneCue(cue);
+    const delta = Math.max(-cue.start, Math.min(duration - cue.end, starts.get(clip.id) - clip.editStart));
+    shifts.set(cue.id, delta);
+    return shiftCue(cue, delta);
+  });
+  return { cues: moved.sort((a, b) => a.start - b.start), entry: { kind: "reorder", shifts } };
 }
 
 /**
@@ -297,6 +319,10 @@ export function undoCaptionEntry(cues, entry, ensureWordsFn) {
   if (!entry || entry.kind === "none") return list.map(cloneCue);
   if (entry.kind === "snapshot") {
     return Array.isArray(entry.cues) ? entry.cues.map(cloneCue) : [];
+  }
+  if (entry.kind === "reorder") {
+    return list.map((cue) => shiftCue(cue, -(entry.shifts.get(cue.id) || 0)))
+      .sort((a, b) => a.start - b.start);
   }
   if (entry.kind !== "cut") return list.map(cloneCue);
 

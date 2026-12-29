@@ -1,3 +1,5 @@
+import { mediaRect, FRAME_MATTE } from "./framing.js";
+
 // Draws the still picture of the video (also used for the live preview).
 
 // Picture colors follow the app theme: walnut + lamplight at night,
@@ -133,8 +135,15 @@ function sourceRect(img, crop) {
   return [crop.x * iw, crop.y * ih, Math.max(1, crop.w * iw), Math.max(1, crop.h * ih)];
 }
 
-function drawPicture(ctx, img, crop, w, h) {
+function drawPicture(ctx, img, crop, w, h, framing) {
   const [sx, sy, sw, sh] = sourceRect(img, crop);
+  if (framing) {
+    const dest = mediaRect(w, h, sw, sh, framing);
+    ctx.fillStyle = FRAME_MATTE;
+    ctx.fillRect(0, 0, w, h);
+    ctx.drawImage(img, sx, sy, sw, sh, dest.x, dest.y, dest.w, dest.h);
+    return;
+  }
   const ia = sw / sh;
   const fa = w / h;
   const cover = (g, gw, gh) => {
@@ -170,12 +179,12 @@ function cropKey(c) {
 }
 function backgroundLayer(canvas, o, w, h) {
   const theme = o.theme === "light" ? "light" : "dark";
-  const key = `${w}x${h}|${theme}|${cropKey(o.crop)}`;
+  const key = `${w}x${h}|${theme}|${cropKey(o.crop)}|${JSON.stringify(o.framing || null)}`;
   const hit = layers.get(canvas);
   if (hit && hit.key === key && hit.image === o.image) return hit.layer;
   const layer = makeCanvas(w, h);
   const g = layer.getContext("2d");
-  if (o.image) drawPicture(g, o.image, o.crop, w, h);
+  if (o.image) drawPicture(g, o.image, o.crop, w, h, o.framing);
   else drawPattern(g, w, h, PALETTES[theme]);
   layers.set(canvas, { key, image: o.image, layer });
   return layer;

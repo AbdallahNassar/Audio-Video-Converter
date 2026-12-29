@@ -5,9 +5,11 @@
 // Produces standard H.264 (yuv420p) + AAC-LC MP4 playable on TikTok, Reels, YouTube, WhatsApp, iOS & Android.
 
 import { Muxer, ArrayBufferTarget } from "../vendor/mp4-muxer/mp4-muxer.mjs";
+import { Input, BlobSource, ALL_FORMATS, VideoSampleSink } from "../vendor/mediabunny/mediabunny.min.mjs";
 import { parseM4aAac } from "./engine-webcodecs.js";
 import { drawFrame, ensureFonts } from "./frame.js";
 import { drawCaptionOverlay, captionVisualStateKey, ensureCaptionFonts } from "./captions.js";
+import { mediaRect, DEFAULT_FRAMING, FRAME_MATTE } from "./framing.js";
 import { mapEditedToSource, editedDuration } from "./timeline.js";
 
 const H264_CODECS = ["avc1.640028", "avc1.4d0028", "avc1.420028"];
@@ -35,88 +37,142 @@ async function pickH264Config(w, h, fps, bitrate) {
   return null;
 }
 
-/**
- * Draw a video element fitted to target canvas (w, h).
- * If aspect ratio differs significantly, draws a soft blurred fill behind and centers the full video
- * (or cover-crops slightly if within 18%), matching the app's photo framing style.
- */
-export function drawVideoFitted(ctx, video, w, h, fitMode = "cover") {
-  const vw = video.videoWidth || w;
-  const vh = video.videoHeight || h;
-  const va = vw / vh;
-  const fa = w / h;
-
-  if (fitMode === "cover" || Math.abs(va - fa) / fa < 0.16) {
-    let dw = w;
-    let dh = h;
-    if (va > fa) dw = h * va;
-    else dh = w / va;
-    ctx.drawImage(video, (w - dw) / 2, (h - dh) / 2, dw, dh);
-    return;
-  }
-
-  // Contain with dark atmospheric backdrop
-  ctx.fillStyle = "#0b0908";
-  ctx.fillRect(0, 0, w, h);
-  let dw = w;
-  let dh = h;
-  if (va > fa) dh = w / va;
-  else dw = h * va;
-  ctx.drawImage(video, (w - dw) / 2, (h - dh) / 2, dw, dh);
-}
-
 function seekVideo(video, targetSec, signal) {
   const clamped = Math.max(0, Math.min(targetSec, Math.max(0, (video.duration || targetSec) - 0.015)));
   if (Math.abs(video.currentTime - clamped) < 0.004 && video.readyState >= 2) {
     return Promise.resolve();
   }
   return new Promise((resolve, reject) => {
-    let settled = false;
-    const done = () => {
-      if (settled) return;
-      settled = true;
+    const finish = (error) => {
       clearTimeout(timer);
       video.removeEventListener("seeked", onSeeked);
-      video.removeEventListener("error", onErr);
+      video.removeEventListener("error", onError);
       signal?.removeEventListener("abort", onAbort);
-      resolve();
+      if (error) reject(new Error(error));
+      else resolve();
     };
-    const onSeeked = () => done();
-    const onErr = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      reject(new Error("video-seek-failed"));
-    };
-    const onAbort = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      reject(new Error("cancelled"));
-    };
-    const timer = setTimeout(done, 1500);
+    const onSeeked = () => finish();
+    const onError = () => finish("video-seek-failed");
+    const onAbort = () => finish("cancelled");
+    const timer = setTimeout(() => {
+      if (video.seeking || video.readyState < 2) onError();
+      else onSeeked();
+    }, 3000);
+    if (signal?.aborted) { onAbort(); return; }
     video.addEventListener("seeked", onSeeked, { once: true });
-    video.addEventListener("error", onErr, { once: true });
+    video.addEventListener("error", onError, { once: true });
     signal?.addEventListener("abort", onAbort, { once: true });
     video.currentTime = clamped;
   });
 }
 
-function loadVideoElement(file) {
+function loadVideoElement(file, signal) {
   return new Promise((resolve, reject) => {
     const url = URL.createObjectURL(file);
-    const v = document.createElement("video");
-    v.muted = true;
-    v.playsInline = true;
-    v.preload = "auto";
-    v.onloadeddata = () => resolve({ video: v, url });
-    v.onerror = () => {
-      URL.revokeObjectURL(url);
-      reject(new Error("video-load-failed"));
+    const video = document.createElement("video");
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = "auto";
+    // WebKit needs an attached video to keep its frame decoder available when seeking.
+    video.className = "export-decoder";
+    video.setAttribute("aria-hidden", "true");
+    const finish = (error) => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+      video.onloadeddata = video.onerror = null;
+      if (error) {
+        video.remove();
+        URL.revokeObjectURL(url);
+        reject(new Error(error));
+      } else {
+        resolve({ video, url });
+      }
     };
-    v.src = url;
-    v.load();
+    const abort = () => finish("cancelled");
+    const timer = setTimeout(() => finish("video-load-failed"), 12000);
+    signal?.addEventListener("abort", abort, { once: true });
+    video.onloadeddata = () => finish(video.videoWidth ? null : "video-load-failed");
+    video.onerror = () => finish("video-load-failed");
+    if (signal?.aborted) { abort(); return; }
+    document.body.append(video);
+    video.src = url;
   });
+}
+
+// A frame source hands out one picture per output frame:
+// { width, height, fps, frames(times) -> async iterator of draw(ctx, x, y, w, h), close() }.
+
+// Decodes the file in order with WebCodecs, so each compressed frame is decoded once.
+async function openDecodedSource(file) {
+  if (typeof VideoDecoder === "undefined") return null;
+  const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
+  try {
+    const track = await input.getPrimaryVideoTrack();
+    if (!track || !(await track.canDecode())) {
+      input.dispose();
+      return null;
+    }
+    const first = await track.getFirstTimestamp();
+    const rate = (await track.computePacketStats(90)).averagePacketRate;
+    const sink = new VideoSampleSink(track);
+    return {
+      width: await track.getDisplayWidth(),
+      height: await track.getDisplayHeight(),
+      fps: Math.min(30, Math.max(24, Math.round(rate) || 30)),
+      async *frames(times) {
+        // +1ms keeps rounding from picking the frame before the one asked for.
+        const samples = sink.samplesAtTimestamps(
+          (function* () { for (const t of times) yield Math.max(first, t + 0.001); })(),
+        );
+        let last = null;
+        try {
+          for (;;) {
+            let timer;
+            const next = await Promise.race([
+              samples.next(),
+              new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("video-decode-stalled")), 10000); }),
+            ]).finally(() => clearTimeout(timer));
+            if (next.done) return;
+            if (next.value) {
+              last?.close();
+              last = next.value;
+            }
+            if (!last) throw new Error("video-decode-failed");
+            yield (ctx, x, y, w, h) => last.draw(ctx, x, y, w, h);
+          }
+        } finally {
+          last?.close();
+          samples.return().catch(() => {});
+        }
+      },
+      close: () => input.dispose(),
+    };
+  } catch {
+    input.dispose();
+    return null;
+  }
+}
+
+// Fallback for files WebCodecs can't decode: seek a <video> element to every frame (slow).
+async function openSeekSource(file, signal) {
+  const { video, url } = await loadVideoElement(file, signal);
+  return {
+    width: video.videoWidth,
+    height: video.videoHeight,
+    fps: 24,
+    async *frames(times) {
+      for (const t of times) {
+        await seekVideo(video, t, signal);
+        yield (ctx, x, y, w, h) => ctx.drawImage(video, x, y, w, h);
+      }
+    },
+    close() {
+      video.removeAttribute("src");
+      video.load();
+      video.remove();
+      URL.revokeObjectURL(url);
+    },
+  };
 }
 
 function muxAudioPackets(muxer, m4aBytes) {
@@ -275,138 +331,156 @@ export async function renderStillWithCaptions({
  * Render an Uploaded Video with non-destructive cuts/splits, Jump Cut / Smooth Fade transitions,
  * aspect ratio formatting, animated Canvas captions, and mixed audio via WebCodecs.
  */
-export async function renderEditedVideo({
-  videoFile,
-  shape = "original", // "original" | "landscape" | "portrait"
-  m4aBytes,
-  timeline,
-  cues = [],
-  captionOpts = {},
-  stageKey = "frame-original",
-  muxKey = "mux-original",
-  onStage,
-  signal,
-}) {
+export async function renderEditedVideo(options) {
   if (typeof VideoEncoder === "undefined") {
     throw new Error("webcodecs-unsupported");
   }
   await Promise.all([ensureFonts(), ensureCaptionFonts()]);
 
-  const { video, url } = await loadVideoElement(videoFile);
-  try {
-    const srcW = video.videoWidth || 1080;
-    const srcH = video.videoHeight || 1920;
-
-    let outW;
-    let outH;
-    if (shape === "landscape") {
-      outW = 1920;
-      outH = 1080;
-    } else if (shape === "portrait") {
-      outW = 1080;
-      outH = 1920;
-    } else {
-      // Cap very large 4K inputs cleanly to 1080p-class so mobile/desktop WebCodecs stays fast and stable
-      const maxDim = 1920;
-      const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
-      outW = even(srcW * scale);
-      outH = even(srcH * scale);
-    }
-
-    const fps = 24;
-    const frameUs = Math.round(1e6 / fps);
-    const totalDur = Math.max(0.2, editedDuration(timeline) || video.duration || 0);
-    const totalFrames = Math.max(1, Math.ceil(totalDur * fps));
-
-    const bitrate = outW * outH >= 1920 * 1000 ? 5_000_000 : 3_200_000;
-    const config = await pickH264Config(outW, outH, fps, bitrate);
-    if (!config) throw new Error("h264-unsupported");
-
-    const aacBuf = m4aBytes.buffer.slice(m4aBytes.byteOffset, m4aBytes.byteOffset + m4aBytes.byteLength);
-    const aacInfo = parseM4aAac(aacBuf);
-    if (!aacInfo) throw new Error("aac-parse-failed");
-
-    const target = new ArrayBufferTarget();
-    const muxer = new Muxer({
-      target,
-      video: { codec: "avc", width: outW, height: outH },
-      audio: { codec: "aac", numberOfChannels: aacInfo.numberOfChannels, sampleRate: aacInfo.sampleRate },
-      fastStart: "in-memory",
-      firstTimestampBehavior: "offset",
-    });
-
-    const canvas = document.createElement("canvas");
-    canvas.width = outW;
-    canvas.height = outH;
-    const ctx = canvas.getContext("2d");
-
-    let encErr = null;
-    let firstChunk = true;
-    const encoder = new VideoEncoder({
-      output: (chunk, meta) => {
-        muxer.addVideoChunk(chunk, firstChunk ? meta : undefined);
-        firstChunk = false;
-      },
-      error: (e) => { encErr = e; },
-    });
-
-    onStage?.(stageKey, 0);
+  const decoded = await openDecodedSource(options.videoFile);
+  if (decoded) {
     try {
-      encoder.configure(config);
-      const keyframeEvery = fps * 2;
-      const fitMode = "cover";
+      return await encodeEditedVideo(decoded, options);
+    } catch (error) {
+      if (options.signal?.aborted) throw new Error("cancelled");
+      console.warn("Fast video decode failed, seeking instead:", error);
+    } finally {
+      decoded.close();
+    }
+  }
+  const seeking = await openSeekSource(options.videoFile, options.signal);
+  try {
+    return await encodeEditedVideo(seeking, options);
+  } finally {
+    seeking.close();
+  }
+}
 
-      for (let i = 0; i < totalFrames; i++) {
+async function encodeEditedVideo(source, {
+  shape = "original", // "original" | "landscape" | "portrait"
+  m4aBytes,
+  timeline,
+  cues = [],
+  captionOpts = {},
+  framing = DEFAULT_FRAMING,
+  stageKey = "frame-original",
+  muxKey = "mux-original",
+  onStage,
+  signal,
+}) {
+  const srcW = source.width || 1080;
+  const srcH = source.height || 1920;
+
+  let outW;
+  let outH;
+  if (shape === "landscape") {
+    outW = 1920;
+    outH = 1080;
+  } else if (shape === "portrait") {
+    outW = 1080;
+    outH = 1920;
+  } else {
+    // Cap very large 4K inputs cleanly to 1080p-class so mobile/desktop WebCodecs stays fast and stable
+    const maxDim = 1920;
+    const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
+    outW = even(srcW * scale);
+    outH = even(srcH * scale);
+  }
+
+  const fps = source.fps;
+  const frameUs = Math.round(1e6 / fps);
+  const totalDur = Math.max(0.2, editedDuration(timeline));
+  const totalFrames = Math.max(1, Math.ceil(totalDur * fps));
+
+  const bitrate = outW * outH >= 1920 * 1000 ? 5_000_000 : 3_200_000;
+  const config = await pickH264Config(outW, outH, fps, bitrate);
+  if (!config) throw new Error("h264-unsupported");
+
+  const aacBuf = m4aBytes.buffer.slice(m4aBytes.byteOffset, m4aBytes.byteOffset + m4aBytes.byteLength);
+  const aacInfo = parseM4aAac(aacBuf);
+  if (!aacInfo) throw new Error("aac-parse-failed");
+
+  const target = new ArrayBufferTarget();
+  const muxer = new Muxer({
+    target,
+    video: { codec: "avc", width: outW, height: outH },
+    audio: { codec: "aac", numberOfChannels: aacInfo.numberOfChannels, sampleRate: aacInfo.sampleRate },
+    fastStart: "in-memory",
+    firstTimestampBehavior: "offset",
+  });
+
+  const canvas = document.createElement("canvas");
+  canvas.width = outW;
+  canvas.height = outH;
+  const ctx = canvas.getContext("2d");
+
+  let encErr = null;
+  let firstChunk = true;
+  const encoder = new VideoEncoder({
+    output: (chunk, meta) => {
+      muxer.addVideoChunk(chunk, firstChunk ? meta : undefined);
+      firstChunk = false;
+    },
+    error: (e) => { encErr = e; },
+  });
+
+  onStage?.(stageKey, 0);
+  try {
+    encoder.configure(config);
+    const keyframeEvery = fps * 2;
+    const dest = mediaRect(outW, outH, srcW, srcH, framing);
+    const times = (function* () {
+      for (let i = 0; i < totalFrames; i++) yield mapEditedToSource(timeline, i / fps).srcTime;
+    })();
+
+    let i = 0;
+    for await (const drawSource of source.frames(times)) {
+      if (signal?.aborted) throw new Error("cancelled");
+      if (encErr) throw encErr;
+      while (encoder.encodeQueueSize > 6) {
+        await new Promise((r) => setTimeout(r, 4));
         if (signal?.aborted) throw new Error("cancelled");
         if (encErr) throw encErr;
-        while (encoder.encodeQueueSize > 6) {
-          await new Promise((r) => setTimeout(r, 4));
-          if (signal?.aborted) throw new Error("cancelled");
-          if (encErr) throw encErr;
-        }
-
-        const t = i / fps;
-        const mapped = mapEditedToSource(timeline, t);
-        await seekVideo(video, mapped.srcTime, signal);
-
-        ctx.clearRect(0, 0, outW, outH);
-        drawVideoFitted(ctx, video, outW, outH, fitMode);
-
-        // Smooth fade dip across cut boundaries when transition === "fade"
-        if (mapped.fadeAlpha < 0.995) {
-          ctx.fillStyle = `rgba(0,0,0,${(1 - mapped.fadeAlpha).toFixed(3)})`;
-          ctx.fillRect(0, 0, outW, outH);
-        }
-
-        if (cues.length) {
-          drawCaptionOverlay(ctx, outW, outH, cues, t, captionOpts);
-        }
-
-        const vf = new VideoFrame(canvas, { timestamp: i * frameUs, duration: frameUs });
-        encoder.encode(vf, { keyFrame: i % keyframeEvery === 0 });
-        vf.close();
-
-        if (i % 6 === 0 || i === totalFrames - 1) {
-          onStage?.(stageKey, (i + 1) / totalFrames);
-        }
       }
 
-      await encoder.flush();
-      if (encErr) throw encErr;
-      onStage?.(stageKey, 1);
+      const t = i / fps;
+      const mapped = mapEditedToSource(timeline, t);
 
-      onStage?.(muxKey, 0.2);
-      muxAudioPackets(muxer, m4aBytes);
-      muxer.finalize();
-      onStage?.(muxKey, 1);
-      return new Blob([target.buffer], { type: "video/mp4" });
-    } finally {
-      try { encoder.close(); } catch {}
-      canvas.width = canvas.height = 0;
+      ctx.fillStyle = FRAME_MATTE;
+      ctx.fillRect(0, 0, outW, outH);
+      drawSource(ctx, dest.x, dest.y, dest.w, dest.h);
+
+      // Smooth fade dip across cut boundaries when transition === "fade"
+      if (mapped.fadeAlpha < 0.995) {
+        ctx.fillStyle = `rgba(0,0,0,${(1 - mapped.fadeAlpha).toFixed(3)})`;
+        ctx.fillRect(0, 0, outW, outH);
+      }
+
+      if (cues.length) {
+        drawCaptionOverlay(ctx, outW, outH, cues, t, captionOpts);
+      }
+
+      const vf = new VideoFrame(canvas, { timestamp: i * frameUs, duration: frameUs });
+      encoder.encode(vf, { keyFrame: i % keyframeEvery === 0 });
+      vf.close();
+
+      if (i % 6 === 0 || i === totalFrames - 1) {
+        onStage?.(stageKey, (i + 1) / totalFrames);
+      }
+      i += 1;
     }
+
+    await encoder.flush();
+    if (encErr) throw encErr;
+    onStage?.(stageKey, 1);
+
+    onStage?.(muxKey, 0.2);
+    muxAudioPackets(muxer, m4aBytes);
+    muxer.finalize();
+    onStage?.(muxKey, 1);
+    return new Blob([target.buffer], { type: "video/mp4" });
   } finally {
-    video.removeAttribute("src");
-    video.load();
-    URL.revokeObjectURL(url);
+    try { encoder.close(); } catch {}
+    canvas.width = canvas.height = 0;
   }
 }
