@@ -1891,16 +1891,25 @@ textarea:focus {
   grid-template-rows: 26px repeat(3, 46px);
   gap: 4px;
 }
-.timeline-labels span {
+.timeline-labels > * {
   display: flex;
   align-items: center;
   font-size: 12px;
   font-weight: 700;
 }
+.timeline-labels button {
+  padding: 0 8px;
+  border: 1px solid var(--muted);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font-family: inherit;
+  cursor: pointer;
+}
 .track-main { --track-color: #78b8a8; --track-ink: #142922; }
 .track-sound { --track-color: #dfb26b; --track-ink: #332408; }
 .track-captions { --track-color: #b9b4ec; --track-ink: #252241; }
-.timeline-labels span[class]::before {
+.timeline-labels [class]::before {
   content: "";
   inline-size: 4px;
   block-size: 16px;
@@ -1969,8 +1978,10 @@ textarea:focus {
 .timeline-add {
   z-index: 1; /* stays readable above the trim shade */
   left: 0;
-  max-width: 100%;
+  width: 100%; /* the whole empty track is the button */
   padding-inline: 10px;
+  border: 1px dashed var(--muted);
+  text-align: left;
   background: transparent;
   color: var(--text);
 }

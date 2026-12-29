@@ -175,8 +175,8 @@
             <div class="timeline-labels">
               <span></span>
               <span id="timelineMainLabel" class="track-main" data-i18n="timelineVideo">الفيديو</span>
-              <span class="track-sound" data-i18n="timelineSound">الصوت</span>
-              <span class="track-captions" data-i18n="timelineCaptions">الكابشنز</span>
+              <button type="button" id="timelineSoundPick" class="track-sound" data-i18n="timelineSound" data-i18n-aria="timelineAddSound">الصوت</button>
+              <button type="button" id="timelineCaptionsPick" class="track-captions" data-i18n="timelineCaptions" data-i18n-aria="timelineAddCaptions">الكابشنز</button>
             </div>
             <div class="timeline-scroll" id="timelineScroll" dir="ltr">
               <div class="timeline-sheet" id="timelineSheet">
@@ -188,6 +188,7 @@
               </div>
             </div>
           </div>
+          <p class="status-line" id="timelineStatus" role="status" hidden></p>
           <div class="timeline-footer">
             <p data-i18n="timelineTip">اسحب العلامة اللي فوق عشان تتنقل في الفيديو. اسحب المقبضين عشان تحدد الجزء اللي عايزه: الضلمة مش هتتصدّر، وتقدر ترجّعها في أي وقت.</p>
             <label class="timeline-zoom">
@@ -415,7 +416,7 @@
                     <button type="button" class="tool-btn" id="loadSampleBtn" data-i18n="capSampleBtn">جرّب بمثال</button>
                     <button type="button" class="tool-btn" id="exportSrtBtn" data-i18n="capExportSrtBtn">تحميل SRT</button>
                   </div>
-                  <input type="file" id="srtInput" accept=".srt,.vtt,.json,.txt" hidden>
+                  <input type="file" id="srtInput" hidden>
                   <input type="file" id="enSrtInput" accept=".srt,.vtt,.txt" hidden>
 
                   <div class="paste-box" id="pasteBox" hidden>

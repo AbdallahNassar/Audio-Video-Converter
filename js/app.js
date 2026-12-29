@@ -1426,7 +1426,10 @@ async function withExtractedAudio(slot, files, valueId) {
   }
   const out = [];
   const show = (ratio) => {
-    if (extracting[slot] === run) $(valueId).textContent = `${t("extracting")} ${fmtNum(Math.round(ratio * 100))}٪`;
+    if (extracting[slot] !== run) return;
+    const text = `${t("extracting")} ${fmtNum(Math.round(ratio * 100))}٪`;
+    $(valueId).textContent = text;
+    if (slot === "bg") timelineStatus(text);
   };
   try {
     const mod = await getEngine();
@@ -1442,6 +1445,7 @@ async function withExtractedAudio(slot, files, valueId) {
     }
     extracting[slot] = null;
     hint("");
+    if (slot === "bg") timelineStatus("");
     return out;
   } catch (error) {
     if (extracting[slot] !== run) return null;
@@ -1449,7 +1453,9 @@ async function withExtractedAudio(slot, files, valueId) {
     extracting[slot] = null;
     if (slot === "audio") renderAudioState();
     else renderBgAudioState();
-    hint(t(error.kind === "no-audio-track" ? "videoNoAudio" : "extractFailed"));
+    const message = t(error.kind === "no-audio-track" ? "videoNoAudio" : "extractFailed");
+    hint(message);
+    if (slot === "bg") timelineStatus(message, true);
     return null;
   }
 }
@@ -1880,10 +1886,7 @@ function renderTrackEditor() {
     main, sound, captions, isVideo, selected: selectedClip, undo: canUndo(tl),
     actions: {
       sound: () => $("pickBgAudio").click(),
-      captions: () => {
-        $("captionsCard").open = true;
-        $("captionsCard").scrollIntoView({ block: "start" });
-      },
+      captions: () => $("importSrtBtn").click(),
     },
   });
 }
@@ -2451,6 +2454,7 @@ $("aiGenerateBtn").addEventListener("click", async () => {
 
 /* ---------- Caption Import / Paste / Copy Prompt / Sample / Export ---------- */
 $("importSrtBtn").addEventListener("click", () => {
+  timelineStatus("");
   $("srtInput").value = "";
   $("srtInput").click();
 });
@@ -2460,7 +2464,9 @@ $("srtInput").addEventListener("change", async () => {
   const txt = await f.text();
   const parsed = parseCaptionInput(txt);
   if (!parsed.length) {
-    setAiStatus(getLang() === "en" ? "Could not read captions from that file." : "ماقدرناش نقرأ كابشنز من الملف ده.", true);
+    const message = getLang() === "en" ? "Could not read captions from that file." : "ماقدرناش نقرأ كابشنز من الملف ده.";
+    setAiStatus(message, true);
+    timelineStatus(message, true);
     return;
   }
   state.cues = parsed;
@@ -2731,6 +2737,7 @@ $("addCueBtn").addEventListener("click", () => {
 
 /* ---------- STUDIO PANEL 3: BACKGROUND AUDIO MIXER ---------- */
 $("pickBgAudio").addEventListener("click", () => {
+  timelineStatus("");
   $("bgAudioInput").value = "";
   $("bgAudioInput").click();
 });
@@ -2738,7 +2745,9 @@ $("bgAudioInput").addEventListener("change", async () => {
   let f = $("bgAudioInput").files && $("bgAudioInput").files[0];
   if (!f) return;
   if (!isAudioFile(f) && !isPickedVideo(f)) {
-    hint(getLang() === "en" ? "Choose a valid audio file for background sound." : "اختار ملف صوت سليم للخلفية.");
+    const message = getLang() === "en" ? "Choose a valid audio file for background sound." : "اختار ملف صوت سليم للخلفية.";
+    hint(message);
+    timelineStatus(message, true);
     return;
   }
   pausePreview();
@@ -2764,6 +2773,7 @@ $("bgAudioInput").addEventListener("change", async () => {
 $("clearBgAudio").addEventListener("click", () => {
   pausePreview();
   extracting.bg = null;
+  timelineStatus("");
   state.bgAudioFile = null;
   state.bgAudioDuration = 0;
   state.bgStart = 0;
@@ -2860,6 +2870,14 @@ $("bgFadeOut").addEventListener("change", (e) => {
   state.bgFadeOut = e.target.checked;
   prefs.set("bgFade", state.bgFadeOut ? "1" : "0");
 });
+
+/** Feedback for files picked from the timeline, where the cards below are out of sight. */
+function timelineStatus(msg, isError = false) {
+  const el = $("timelineStatus");
+  el.textContent = msg;
+  el.classList.toggle("is-error", isError);
+  el.hidden = !msg;
+}
 
 function hint(msg) {
   $("formHint").textContent = msg;

@@ -35,6 +35,10 @@ export function bindTimelineView({ seek, move, select, trim }) {
     else if (clientX < rect.left + 28) scroll.scrollLeft -= 14;
   }
 
+  // The track names open the file picker too, also when the track already has something.
+  byId("timelineSoundPick").addEventListener("click", () => model.actions.sound());
+  byId("timelineCaptionsPick").addEventListener("click", () => model.actions.captions());
+
   const knob = document.createElement("i");
   knob.className = "timeline-knob";
   knob.setAttribute("aria-hidden", "true");
