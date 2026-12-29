@@ -3,8 +3,7 @@
 // falls back cleanly to ffmpeg.wasm for all other formats or browsers without WebCodecs H.264.
 import { Muxer, ArrayBufferTarget } from "../vendor/mp4-muxer/mp4-muxer.mjs";
 import { ENGINE_OPTS, SIZES } from "./engine.js";
-
-const H264_CODECS = ["avc1.640028", "avc1.4d0028", "avc1.420028"];
+import { H264_CODECS, waitForQueue, flushEncoder } from "./h264.js";
 
 function readStr(v, off, len) {
   let s = "";
@@ -235,11 +234,10 @@ async function encodeStillSegment(jpegBlob, w, h, fps, segSeconds, signal, onPro
     for (let i = 0; i < totalFrames; i++) {
       if (signal && signal.aborted) throw new Error("cancelled");
       if (encErr) throw encErr;
-      while (encoder.encodeQueueSize > 8) {
-        await new Promise((r) => setTimeout(r, 4));
+      await waitForQueue(encoder, 8, () => {
         if (signal && signal.aborted) throw new Error("cancelled");
         if (encErr) throw encErr;
-      }
+      });
       const vf = new VideoFrame(bitmap, { timestamp: i * frameUs, duration: frameUs });
       encoder.encode(vf, { keyFrame: i === 0 });
       vf.close();
@@ -247,7 +245,7 @@ async function encodeStillSegment(jpegBlob, w, h, fps, segSeconds, signal, onPro
         onProgress((i + 1) / totalFrames);
       }
     }
-    await encoder.flush();
+    await flushEncoder(encoder);
     if (encErr) throw encErr;
     return chunks.length ? { chunks, segUs: totalFrames * frameUs, frameUs } : null;
   } finally {

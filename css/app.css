@@ -756,6 +756,7 @@ button.row:active { background: var(--light-soft); }
 .result .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .result .actions .btn:only-child { grid-column: 1 / -1; }
 
+.error-detail { margin: 8px 0 12px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; user-select: text; }
 .error-text { margin: 0; padding: 14px; border-radius: 12px; border: 1px solid var(--danger); background: var(--surface); font-size: 16px; }
 
 @media (prefers-reduced-motion: reduce) {

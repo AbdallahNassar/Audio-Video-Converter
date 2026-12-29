@@ -2672,6 +2672,7 @@ function setProgress(ratio) {
 }
 
 const PREFIX_STEPS = new Set(["download", "read", "audio"]);
+let lastStep = "";
 function buildSteps(shapes, firstTime) {
   const steps = [];
   if (firstTime) steps.push({ id: "download", label: stageLabel("download"), weight: 3 });
@@ -2709,7 +2710,9 @@ function buildSteps(shapes, firstTime) {
     }
     setProgress(acc / total);
   };
+  const started = performance.now();
   return (id, r) => {
+    lastStep = `${id} ${Math.round(r * 100)}% after ${Math.round((performance.now() - started) / 1000)}s`;
     done.set(id, Math.max(done.get(id) ?? 0, r));
     current = id;
     if (!queued) {
@@ -3534,6 +3537,11 @@ $("cancelBtn").addEventListener("click", () => {
 function showError(err) {
   console.error(err);
   $("errorText").textContent = errorMessage(err);
+  // Shown so a screenshot of this screen says where it broke.
+  const source = state.sourceMode === "video" && state.videoFile
+    ? `${state.videoWidth}x${state.videoHeight} ${Math.round(state.videoDuration)}s ${fmtSize(state.videoFile.size)}` : "";
+  const detail = [lastStep, err?.kind, String(err?.message || err).slice(0, 200), source];
+  $("errorDetail").textContent = detail.filter(Boolean).join(" · ");
   show("errorView");
 }
 $("retryBtn").addEventListener("click", () => show("formView"));

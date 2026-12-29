@@ -11,8 +11,7 @@ import { drawFrame, ensureFonts } from "./frame.js";
 import { drawCaptionOverlay, captionVisualStateKey, ensureCaptionFonts } from "./captions.js";
 import { mediaRect, DEFAULT_FRAMING, FRAME_MATTE } from "./framing.js";
 import { mapEditedToSource, editedDuration } from "./timeline.js";
-
-const H264_CODECS = ["avc1.640028", "avc1.4d0028", "avc1.420028"];
+import { H264_CODECS, ENCODER_STALLED, waitForQueue, flushEncoder } from "./h264.js";
 
 function even(n) {
   return Math.max(2, Math.round(n / 2) * 2);
@@ -275,11 +274,10 @@ export async function renderStillWithCaptions({
     for (let i = 0; i < totalFrames; i++) {
       if (signal?.aborted) throw new Error("cancelled");
       if (encErr) throw encErr;
-      while (encoder.encodeQueueSize > 8) {
-        await new Promise((r) => setTimeout(r, 4));
+      await waitForQueue(encoder, 8, () => {
         if (signal?.aborted) throw new Error("cancelled");
         if (encErr) throw encErr;
-      }
+      });
 
       const t = i / fps;
       const mapped = timeline ? mapEditedToSource(timeline, t) : { fadeAlpha: 1 };
@@ -311,7 +309,7 @@ export async function renderStillWithCaptions({
       }
     }
 
-    await encoder.flush();
+    await flushEncoder(encoder);
     if (encErr) throw encErr;
     onStage?.(stageKey, 1);
 
@@ -338,21 +336,29 @@ export async function renderEditedVideo(options) {
   await Promise.all([ensureFonts(), ensureCaptionFonts()]);
 
   const decoded = await openDecodedSource(options.videoFile);
+  let fastError = null;
   if (decoded) {
     try {
       return await encodeEditedVideo(decoded, options);
     } catch (error) {
       if (options.signal?.aborted) throw new Error("cancelled");
+      // Seeking would feed the same encoder, so it cannot help with a stall.
+      if (error.message === ENCODER_STALLED) throw error;
       console.warn("Fast video decode failed, seeking instead:", error);
+      fastError = error;
     } finally {
       decoded.close();
     }
   }
-  const seeking = await openSeekSource(options.videoFile, options.signal);
+  let seeking = null;
   try {
+    seeking = await openSeekSource(options.videoFile, options.signal);
     return await encodeEditedVideo(seeking, options);
+  } catch (error) {
+    if (fastError && !options.signal?.aborted) error.message += ` (fast: ${fastError.message})`;
+    throw error;
   } finally {
-    seeking.close();
+    seeking?.close();
   }
 }
 
@@ -437,11 +443,10 @@ async function encodeEditedVideo(source, {
     for await (const drawSource of source.frames(times)) {
       if (signal?.aborted) throw new Error("cancelled");
       if (encErr) throw encErr;
-      while (encoder.encodeQueueSize > 6) {
-        await new Promise((r) => setTimeout(r, 4));
+      await waitForQueue(encoder, 6, () => {
         if (signal?.aborted) throw new Error("cancelled");
         if (encErr) throw encErr;
-      }
+      });
 
       const t = i / fps;
       const mapped = mapEditedToSource(timeline, t);
@@ -470,7 +475,7 @@ async function encodeEditedVideo(source, {
       i += 1;
     }
 
-    await encoder.flush();
+    await flushEncoder(encoder);
     if (encErr) throw encErr;
     onStage?.(stageKey, 1);
 
