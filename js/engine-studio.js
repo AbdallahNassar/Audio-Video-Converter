@@ -1,4 +1,4 @@
-// Studio video renderer (WebCodecs VideoEncoder + Canvas 2D + mp4-muxer):
+// Studio video renderer (WebCodecs VideoEncoder + WebGL compositor + mp4-muxer):
 // Renders:
 // 1. Audio + Still Image + Animated Captions (+ optional cuts/fades + optional background audio)
 // 2. Uploaded Video + Cuts/Splits + Smooth Fade / Jump Cut transitions + Aspect Ratio + Animated Captions + Mixed Audio
@@ -11,6 +11,7 @@ import { drawFrame, ensureFonts } from "./frame.js";
 import { drawCaptionOverlay, captionVisualStateKey, ensureCaptionFonts } from "./captions.js";
 import { mediaRect, DEFAULT_FRAMING, FRAME_MATTE } from "./framing.js";
 import { mapEditedToSource, editedDuration } from "./timeline.js";
+import { createCompositor } from "./compositor.js";
 import { H264_CODECS, ENCODER_STALLED, waitForQueue, flushEncoder } from "./h264.js";
 
 function even(n) {
@@ -99,7 +100,17 @@ function loadVideoElement(file, signal) {
 }
 
 // A frame source hands out one picture per output frame:
-// { width, height, fps, frames(times) -> async iterator of draw(ctx, x, y, w, h), close() }.
+// { width, height, fps, frames(times) -> async iterator of pictures, close() }.
+// A picture offers draw(ctx, x, y, w, h) and texture() for the compositor.
+
+const decodedPicture = (sample) => ({
+  draw: (ctx, x, y, w, h) => sample.draw(ctx, x, y, w, h),
+  texture() {
+    const image = sample.toVideoFrame();
+    // The stored frame is not rotated; the compositor turns it.
+    return { image, rotation: sample.rotation, flip: sample.flip, release: () => image.close() };
+  },
+});
 
 // Decodes the file in order with WebCodecs, so each compressed frame is decoded once.
 async function openDecodedSource(file) {
@@ -137,7 +148,7 @@ async function openDecodedSource(file) {
               last = next.value;
             }
             if (!last) throw new Error("video-decode-failed");
-            yield (ctx, x, y, w, h) => last.draw(ctx, x, y, w, h);
+            yield decodedPicture(last);
           }
         } finally {
           last?.close();
@@ -162,7 +173,11 @@ async function openSeekSource(file, signal) {
     async *frames(times) {
       for (const t of times) {
         await seekVideo(video, t, signal);
-        yield (ctx, x, y, w, h) => ctx.drawImage(video, x, y, w, h);
+        yield {
+          draw: (ctx, x, y, w, h) => ctx.drawImage(video, x, y, w, h),
+          // The video element already shows the picture the right way up.
+          texture: () => ({ image: video, rotation: 0, flip: false }),
+        };
       }
     },
     close() {
@@ -250,10 +265,7 @@ export async function renderStillWithCaptions({
   baseCanvas.height = h;
   drawFrame(baseCanvas, frameOpts);
 
-  const workCanvas = document.createElement("canvas");
-  workCanvas.width = w;
-  workCanvas.height = h;
-  const ctx = workCanvas.getContext("2d", { alpha: false });
+  const compositor = createCompositor(w, h, "#000000");
 
   let encErr = null;
   let firstChunk = true;
@@ -268,7 +280,6 @@ export async function renderStillWithCaptions({
   onStage?.(stageKey, 0);
   try {
     encoder.configure(config);
-    let lastKey = "";
     const keyframeEvery = fps * 10;
 
     for (let i = 0; i < totalFrames; i++) {
@@ -285,20 +296,21 @@ export async function renderStillWithCaptions({
       const capKey = captionVisualStateKey(cues, t, captionOpts);
       const stateKey = `${capKey}|f${fadeBucket}`;
 
-      if (stateKey !== lastKey) {
-        ctx.clearRect(0, 0, w, h);
-        ctx.drawImage(baseCanvas, 0, 0);
-        if (mapped.fadeAlpha < 0.995) {
-          ctx.fillStyle = `rgba(0,0,0,${(1 - mapped.fadeAlpha).toFixed(3)})`;
-          ctx.fillRect(0, 0, w, h);
-        }
-        if (cues.length) {
-          drawCaptionOverlay(ctx, w, h, cues, t, captionOpts);
-        }
-        lastKey = stateKey;
-      }
+      const canvas = compositor.compose({
+        overlayKey: stateKey,
+        paint: (ctx) => {
+          ctx.drawImage(baseCanvas, 0, 0);
+          if (mapped.fadeAlpha < 0.995) {
+            ctx.fillStyle = `rgba(0,0,0,${(1 - mapped.fadeAlpha).toFixed(3)})`;
+            ctx.fillRect(0, 0, w, h);
+          }
+          if (cues.length) {
+            drawCaptionOverlay(ctx, w, h, cues, t, captionOpts);
+          }
+        },
+      });
 
-      const vf = new VideoFrame(workCanvas, { timestamp: i * frameUs, duration: frameUs });
+      const vf = new VideoFrame(canvas, { timestamp: i * frameUs, duration: frameUs });
       encoder.encode(vf, { keyFrame: i % keyframeEvery === 0 });
       vf.close();
 
@@ -321,7 +333,7 @@ export async function renderStillWithCaptions({
   } finally {
     try { encoder.close(); } catch {}
     baseCanvas.width = baseCanvas.height = 0;
-    workCanvas.width = workCanvas.height = 0;
+    compositor.close();
   }
 }
 
@@ -450,11 +462,7 @@ async function encodeEditedVideo(source, {
     firstTimestampBehavior: "offset",
   });
 
-  const canvas = document.createElement("canvas");
-  canvas.width = outW;
-  canvas.height = outH;
-  // Opaque: WebKit hands an opaque canvas to the encoder far faster.
-  const ctx = canvas.getContext("2d", { alpha: false });
+  const compositor = createCompositor(outW, outH, FRAME_MATTE);
 
   let encErr = null;
   let firstChunk = true;
@@ -482,7 +490,7 @@ async function encodeEditedVideo(source, {
     for (let failures = 0; ;) {
       const resumedAt = i;
       try {
-        for await (const drawSource of current.frames(timesFrom(i))) {
+        for await (const picture of current.frames(timesFrom(i))) {
           if (signal?.aborted) throw new Error("cancelled");
           if (encErr) throw encErr;
           await waitForQueue(encoder, 6, () => {
@@ -493,19 +501,14 @@ async function encodeEditedVideo(source, {
           const t = i / fps;
           const mapped = mapEditedToSource(timeline, t);
 
-          ctx.fillStyle = FRAME_MATTE;
-          ctx.fillRect(0, 0, outW, outH);
-          drawSource(ctx, dest.x, dest.y, dest.w, dest.h);
-
-          // Smooth fade dip across cut boundaries when transition === "fade"
-          if (mapped.fadeAlpha < 0.995) {
-            ctx.fillStyle = `rgba(0,0,0,${(1 - mapped.fadeAlpha).toFixed(3)})`;
-            ctx.fillRect(0, 0, outW, outH);
-          }
-
-          if (cues.length) {
-            drawCaptionOverlay(ctx, outW, outH, cues, t, captionOpts);
-          }
+          const canvas = compositor.compose({
+            picture,
+            dest,
+            // Smooth fade dip across cut boundaries when transition === "fade"
+            fade: mapped.fadeAlpha < 0.995 ? 1 - mapped.fadeAlpha : 0,
+            overlayKey: cues.length ? captionVisualStateKey(cues, t, captionOpts) : "none",
+            paint: (ctx) => drawCaptionOverlay(ctx, outW, outH, cues, t, captionOpts),
+          });
 
           const vf = new VideoFrame(canvas, { timestamp: i * frameUs, duration: frameUs });
           encoder.encode(vf, { keyFrame: i % keyframeEvery === 0 });
@@ -547,6 +550,6 @@ async function encodeEditedVideo(source, {
   } finally {
     current?.close();
     try { encoder.close(); } catch {}
-    canvas.width = canvas.height = 0;
+    compositor.close();
   }
 }

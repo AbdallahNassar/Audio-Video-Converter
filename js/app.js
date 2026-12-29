@@ -27,9 +27,10 @@ import {
   getSegmentRanges,
   mapEditedToSource,
   splitAtEditTime,
-  trimStartAtEditTime,
-  trimEndAtEditTime,
-  trimEdge,
+  getTrim,
+  hasTrim,
+  setTrim,
+  trimmedTimeline,
   reserveSegmentIds,
   deleteSegment,
   moveSegment,
@@ -313,12 +314,14 @@ function autosave() {
     }
     const tl = state.timeline;
     const cues = realCues();
-    const data = cues.length || hasEdits(tl) ? {
+    const data = cues.length || hasEdits(tl) || hasTrim(tl) ? {
       name: (id.mode === "video" ? state.videoFile : state.audios[0].file).name,
       enabled: state.captionsEnabled,
       cues,
       segments: tl.segments,
       history: tl.history,
+      trimIn: tl.trimIn,
+      trimOut: tl.trimOut,
       transition: tl.transition,
       capLog: packLog(state.capLog),
     } : null;
@@ -340,9 +343,11 @@ function restoreSaved(entry) {
   const tl = state.timeline;
   const fits = entry.segments?.length && entry.segments.every((s) => s.srcEnd <= tl.sourceDuration + 0.2);
   if (fits) {
-    reserveSegmentIds([entry.segments, ...entry.history].flat());
+    reserveSegmentIds([entry.segments, ...entry.history.map((h) => h.segments || h)].flat());
     tl.segments = entry.segments;
     tl.history = entry.history;
+    tl.trimIn = entry.trimIn ?? null;
+    tl.trimOut = entry.trimOut ?? null;
     state.capLog = unpackLog(entry.capLog);
   }
   tl.transition = entry.transition;
@@ -933,7 +938,8 @@ function startPreviewPlayback() {
   if (state.playing) return;
   const duration = previewDuration();
   if (duration <= 0) return;
-  if (state.playTime >= duration - 0.02) state.playTime = 0;
+  const kept = state.timeline ? getTrim(state.timeline) : { start: 0, end: duration };
+  if (state.playTime >= kept.end - 0.02 || state.playTime < kept.start - 0.02) state.playTime = kept.start;
 
   const main = previewMainElement();
   if (main) queuedSeeks.delete(main);
@@ -944,7 +950,8 @@ function startPreviewPlayback() {
   let bgActive = false;
   let bgBlocked = false;
   const background = Boolean(state.bgAudioFile && state.bgAudioDuration > 0);
-  const bgStart = backgroundStart(duration);
+  // Sound placed before the trimmed start begins with the video, as it does in the export.
+  const bgStart = Math.max(kept.start, backgroundStart(duration));
   const run = ++previewRun;
   state.playing = true;
   $("playToggle").classList.add("is-playing");
@@ -984,8 +991,8 @@ function startPreviewPlayback() {
         previewBgEl.pause();
       }
     }
-    const fade = state.bgFadeOut && duration - bgStart > 2.6
-      ? Math.min(1, Math.max(0, (duration - state.playTime) / 2)) : 1;
+    const fade = state.bgFadeOut && kept.end - bgStart > 2.6
+      ? Math.min(1, Math.max(0, (kept.end - state.playTime) / 2)) : 1;
     syncPreviewVolumes(fade);
   }
 
@@ -1017,8 +1024,8 @@ function startPreviewPlayback() {
         state.playTime = main.ended ? duration : main.currentTime;
       }
     }
-    if (state.playTime >= duration) {
-      state.playTime = duration;
+    if (state.playTime >= kept.end) {
+      state.playTime = kept.end;
       pausePreview();
     } else {
       updateBackground(Boolean(main && (main.seeking || main.readyState < 3)));
@@ -1819,20 +1826,21 @@ const timelineView = bindTimelineView({
   trim: trimTimelineEdge,
 });
 
+/** Returns false when the end did not move. */
+function moveTrim(edge, time) {
+  if (!state.timeline || !setTrim(state.timeline, edge, time)) return false;
+  // Trimming leaves the captions alone; the empty entry keeps their undo log in step.
+  state.capLog = pushCaptionLog(state.capLog, { kind: "none" });
+  renderTimelineUi();
+  return true;
+}
+
 function trimTimelineEdge(edge, time) {
   if (!state.timeline) return;
   pausePreview();
-  const res = trimEdge(state.timeline, edge, time);
-  if (res.ok) {
-    const cut = applyCutToCues(state.cues, res.cutStart, res.cutEnd, ensureWordTimings);
-    state.cues = cut.cues;
-    state.capLog = pushCaptionLog(state.capLog, cut.entry);
-    renderCueList();
-    renderCaptionPill();
-    renderTimelineUi();
-    renderBgAudioState();
-  }
-  seekMediaToEditedTime(edge === "start" ? 0 : editedDuration(state.timeline) - 0.05);
+  moveTrim(edge, time);
+  const kept = getTrim(state.timeline);
+  seekMediaToEditedTime(edge === "start" ? kept.start : kept.end - 0.05);
 }
 
 function syncTimelinePlayhead() {
@@ -1867,6 +1875,7 @@ function renderTrackEditor() {
   if (!ranges.some((r) => r.id === selectedClip)) selectedClip = null;
   timelineView.render({
     canTrim: Boolean(tl && duration > 0.5 && (isVideo || state.audios.length === 1)),
+    trim: tl ? getTrim(tl) : { start: 0, end: duration },
     duration: main.length ? duration : 0,
     main, sound, captions, isVideo, selected: selectedClip, undo: canUndo(tl),
     actions: {
@@ -1941,12 +1950,13 @@ function renderTimelineUi() {
   if (!canTrim) return;
 
   const ranges = getSegmentRanges(tl);
-  const total = editedDuration(tl);
-  const edited = hasEdits(tl);
+  const kept = getTrim(tl);
+  const total = kept.end - kept.start;
+  const edited = hasEdits(tl) || hasTrim(tl);
 
   const pill = $("trimPill");
   pill.classList.toggle("is-active", edited);
-  if (edited) {
+  if (edited && ranges.length > 1) {
     pill.textContent = getLang() === "en"
       ? `${fmtNum(ranges.length)} clips · ${fmtDuration(total)}`
       : `${fmtNum(ranges.length)} مقاطع · ${fmtDuration(total)}`;
@@ -2030,35 +2040,13 @@ $("splitHereBtn").addEventListener("click", () => {
   renderPreview();
 });
 
-$("trimStartBtn").addEventListener("click", () => {
-  if (!state.timeline) return;
-  pausePreview();
-  const res = trimStartAtEditTime(state.timeline, state.playTime);
-  if (!res.ok) return;
-  const cutRes = applyCutToCues(state.cues, res.cutStart, res.cutEnd, ensureWordTimings);
-  state.cues = cutRes.cues;
-  state.capLog = pushCaptionLog(state.capLog, cutRes.entry);
-  renderCueList();
-  renderCaptionPill();
-  renderTimelineUi();
-  renderBgAudioState();
-  seekMediaToEditedTime(res.cutStart);
-});
-
-$("trimEndBtn").addEventListener("click", () => {
-  if (!state.timeline) return;
-  pausePreview();
-  const res = trimEndAtEditTime(state.timeline, state.playTime);
-  if (!res.ok) return;
-  const cutRes = applyCutToCues(state.cues, res.cutStart, res.cutEnd, ensureWordTimings);
-  state.cues = cutRes.cues;
-  state.capLog = pushCaptionLog(state.capLog, cutRes.entry);
-  renderCueList();
-  renderCaptionPill();
-  renderTimelineUi();
-  renderBgAudioState();
-  seekMediaToEditedTime(Math.max(0, res.cutStart - 0.1));
-});
+for (const [id, edge] of [["trimStartBtn", "start"], ["trimEndBtn", "end"]]) {
+  $(id).addEventListener("click", () => {
+    if (!state.timeline) return;
+    pausePreview();
+    if (moveTrim(edge, state.playTime)) renderPreview();
+  });
+}
 
 $("trimUndoBtn").addEventListener("click", () => {
   if (!state.timeline) return;
@@ -2559,7 +2547,7 @@ $("loadSampleBtn").addEventListener("click", () => {
 
 $("exportSrtBtn").addEventListener("click", () => {
   if (!state.cues.length) return;
-  const srt = toSrt(state.cues, "both");
+  const srt = toSrt(exportPlan().cues, "both");
   const blob = new Blob([srt], { type: "text/plain;charset=utf-8" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
@@ -2788,6 +2776,20 @@ $("clearBgAudio").addEventListener("click", () => {
 
 function backgroundStart(duration = activeMediaDuration()) {
   return duration > 0 ? Math.min(state.bgStart, Math.max(0, duration - 0.1)) : 0;
+}
+
+/** What gets exported: the trim window applied to the cuts, captions and background sound. */
+function exportPlan() {
+  const tl = state.timeline;
+  if (!tl) return { timeline: null, cues: state.cues, bgStart: backgroundStart() };
+  const { start, end } = getTrim(tl);
+  const length = end - start;
+  const cues = state.cues
+    .map((cue) => shiftCue(cue, -start))
+    .filter((cue) => cue.end > 0.05 && cue.start < length - 0.05)
+    .map((cue) => ({ ...cue, start: Math.max(0, cue.start), end: Math.min(length, cue.end) }));
+  const bgStart = Math.min(Math.max(0, backgroundStart() - start), Math.max(0, length - 0.1));
+  return { timeline: trimmedTimeline(tl), cues, bgStart };
 }
 
 function renderBgAudioState() {
@@ -3087,7 +3089,8 @@ async function runVideoProject(my) {
   $("steps").hidden = false;
 
   const shape = state.videoShape;
-  const cutsExist = hasEdits(state.timeline);
+  const plan = exportPlan();
+  const cutsExist = hasEdits(plan.timeline);
   const captionsExist = isCaptionsActive();
   const bgExist = Boolean(state.bgAudioFile);
   const volChanged = bgExist && state.origVolume !== 100;
@@ -3109,14 +3112,14 @@ async function runVideoProject(my) {
   if (!needsReencode && (bgExist || volChanged)) {
     const mixed = await mod.prepareStudioAudio({
       mainFile: state.videoFile,
-      segments: state.timeline ? state.timeline.segments : null,
+      segments: plan.timeline ? plan.timeline.segments : null,
       transition: state.timeline ? state.timeline.transition : "fade",
       fadeSec: state.timeline ? state.timeline.fadeSec : 0.32,
       origVolume: effectiveOrigVolume(),
       bgFile: state.bgAudioFile,
       bgVolume: state.bgVolume / 100,
       bgLoop: state.bgLoop,
-      bgStart: backgroundStart(),
+      bgStart: plan.bgStart,
       bgFadeOut: state.bgFadeOut,
       targetDuration: state.videoDuration,
       onStage: (id, r) => { if (my === job) step(id, r); },
@@ -3138,14 +3141,14 @@ async function runVideoProject(my) {
   // If absolutely nothing changed (no cuts, no captions, no bg audio, original shape), still prepare cleanly
   const mixed = await mod.prepareStudioAudio({
     mainFile: state.videoFile,
-    segments: state.timeline ? state.timeline.segments : null,
+    segments: plan.timeline ? plan.timeline.segments : null,
     transition: state.timeline ? state.timeline.transition : "fade",
     fadeSec: state.timeline ? state.timeline.fadeSec : 0.32,
     origVolume: effectiveOrigVolume(),
     bgFile: state.bgAudioFile,
     bgVolume: state.bgVolume / 100,
     bgLoop: state.bgLoop,
-    bgStart: backgroundStart(),
+    bgStart: plan.bgStart,
     bgFadeOut: state.bgFadeOut,
     targetDuration: state.videoDuration,
     onStage: (id, r) => { if (my === job) step(id, r); },
@@ -3165,8 +3168,8 @@ async function runVideoProject(my) {
       shape,
       framing: getFraming(shape),
       m4aBytes: mixed.bytes,
-      timeline: state.timeline || createTimeline(mixed.duration),
-      cues: captionsExist ? state.cues : [],
+      timeline: plan.timeline || createTimeline(mixed.duration),
+      cues: captionsExist ? plan.cues : [],
       captionOpts: currentCaptionOpts(),
       stageKey: `frame-${shape}`,
       muxKey: `mux-${shape}`,
@@ -3213,8 +3216,9 @@ async function runSingleAudioProject(my, shapes, title) {
   };
 
   const mainFile = state.audios[0].file;
+  const plan = exportPlan();
   const captionsExist = isCaptionsActive();
-  const cutsExist = hasEdits(state.timeline);
+  const cutsExist = hasEdits(plan.timeline);
   const bgExist = Boolean(state.bgAudioFile);
   const volChanged = bgExist && state.origVolume !== 100;
   const needsAudioProcess = cutsExist || bgExist || volChanged;
@@ -3233,14 +3237,14 @@ async function runSingleAudioProject(my, shapes, title) {
 
     const mixed = await mod.prepareStudioAudio({
       mainFile,
-      segments: state.timeline ? state.timeline.segments : null,
+      segments: plan.timeline ? plan.timeline.segments : null,
       transition: state.timeline ? state.timeline.transition : "fade",
       fadeSec: state.timeline ? state.timeline.fadeSec : 0.32,
       origVolume: effectiveOrigVolume(),
       bgFile: state.bgAudioFile,
       bgVolume: state.bgVolume / 100,
       bgLoop: state.bgLoop,
-      bgStart: backgroundStart(),
+      bgStart: plan.bgStart,
       bgFadeOut: state.bgFadeOut,
       targetDuration: state.audioDuration,
       onStage: (id, r) => { if (my === job) step(id, r); },
@@ -3259,8 +3263,8 @@ async function runSingleAudioProject(my, shapes, title) {
           height: SIZES[s].h,
           m4aBytes: mixed.bytes,
           duration: mixed.duration,
-          timeline: state.timeline,
-          cues: state.cues,
+          timeline: plan.timeline,
+          cues: plan.cues,
           captionOpts: currentCaptionOpts(),
           stageKey: `frame-${s}`,
           muxKey: `mux-${s}`,
@@ -3293,14 +3297,14 @@ async function runSingleAudioProject(my, shapes, title) {
     }
     const mixed = await mod.prepareStudioAudio({
       mainFile,
-      segments: state.timeline ? state.timeline.segments : null,
+      segments: plan.timeline ? plan.timeline.segments : null,
       transition: state.timeline ? state.timeline.transition : "fade",
       fadeSec: state.timeline ? state.timeline.fadeSec : 0.32,
       origVolume: effectiveOrigVolume(),
       bgFile: state.bgAudioFile,
       bgVolume: state.bgVolume / 100,
       bgLoop: state.bgLoop,
-      bgStart: backgroundStart(),
+      bgStart: plan.bgStart,
       bgFadeOut: state.bgFadeOut,
       targetDuration: state.audioDuration,
       onStage: (id, r) => { if (my === job) step(id, r); },

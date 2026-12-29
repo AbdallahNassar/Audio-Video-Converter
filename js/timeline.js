@@ -16,6 +16,10 @@ export function createTimeline(duration) {
     segments: d > 0 ? [{ id: nextSegId(), srcStart: 0, srcEnd: +d.toFixed(3) }] : [],
     transition: "fade", // "jump" | "fade"
     fadeSec: 0.32,      // duration of fade-out/fade-in across a cut boundary when transition === "fade"
+    // The part that plays and exports, as source times (null = that end is untrimmed).
+    // Nothing is removed, so either end can be dragged back out.
+    trimIn: null,
+    trimOut: null,
     history: [],        // undo stack of previous segment snapshots
   };
 }
@@ -25,7 +29,7 @@ export function cloneSegments(segs) {
 }
 
 function pushUndo(tl) {
-  tl.history.push(cloneSegments(tl.segments));
+  tl.history.push({ segments: cloneSegments(tl.segments), trimIn: tl.trimIn, trimOut: tl.trimOut });
   if (tl.history.length > 25) tl.history.shift();
 }
 
@@ -35,7 +39,10 @@ export function canUndo(tl) {
 
 export function undoTimeline(tl) {
   if (!tl || !tl.history.length) return false;
-  tl.segments = tl.history.pop();
+  const entry = tl.history.pop();
+  // Histories saved before trimming became reversible hold the segment list alone.
+  if (Array.isArray(entry)) tl.segments = entry;
+  else ({ segments: tl.segments, trimIn: tl.trimIn, trimOut: tl.trimOut } = entry);
   return true;
 }
 
@@ -43,6 +50,7 @@ export function resetTimeline(tl) {
   if (!tl || !tl.sourceDuration) return false;
   pushUndo(tl);
   tl.segments = [{ id: nextSegId(), srcStart: 0, srcEnd: +tl.sourceDuration.toFixed(3) }];
+  tl.trimIn = tl.trimOut = null;
   return true;
 }
 
@@ -137,69 +145,81 @@ export function splitAtEditTime(tl, editTime) {
   return { ok: false };
 }
 
-/**
- * Trim the start of the segment at `editTime` (removes everything in this segment before editTime),
- * OR if `editTime` is inside a single segment, moves its start forward.
- */
-export function trimStartAtEditTime(tl, editTime) {
-  const ranges = getSegmentRanges(tl);
-  const MIN_SEG = 0.25;
-  for (const r of ranges) {
-    if (editTime > r.editStart + 0.05 && editTime < r.editEnd - MIN_SEG) {
-      const removed = editTime - r.editStart;
-      const newSrcStart = +(r.srcStart + removed).toFixed(3);
-      pushUndo(tl);
-      tl.segments[r.index] = { id: r.id, srcStart: newSrcStart, srcEnd: r.srcEnd };
-      return { ok: true, cutStart: r.editStart, cutEnd: editTime };
-    }
+const MIN_KEPT = 0.5;
+const NEAR = 0.001;
+
+// Source times survive splits and deletions; a moment that was removed snaps to what is left.
+function editTimeOf(ranges, src, edge) {
+  const start = edge === "start";
+  const hit = ranges.find((r) => start
+    ? src >= r.srcStart - NEAR && src < r.srcEnd - NEAR
+    : src > r.srcStart + NEAR && src <= r.srcEnd + NEAR);
+  if (hit) return hit.editStart + Math.max(0, Math.min(hit.dur, src - hit.srcStart));
+  if (start) {
+    const next = ranges.filter((r) => r.srcStart >= src - NEAR).sort((a, b) => a.srcStart - b.srcStart)[0];
+    return next ? next.editStart : 0;
   }
-  return { ok: false };
+  const previous = ranges.filter((r) => r.srcEnd <= src + NEAR).sort((a, b) => b.srcEnd - a.srcEnd)[0];
+  return previous ? previous.editEnd : ranges.at(-1)?.editEnd ?? 0;
 }
 
-/**
- * Trim the end of the segment at `editTime` (removes everything in this segment after editTime).
- */
-export function trimEndAtEditTime(tl, editTime) {
-  const ranges = getSegmentRanges(tl);
-  const MIN_SEG = 0.25;
-  for (const r of ranges) {
-    if (editTime > r.editStart + MIN_SEG && editTime < r.editEnd - 0.05) {
-      const keep = editTime - r.editStart;
-      const newSrcEnd = +(r.srcStart + keep).toFixed(3);
-      pushUndo(tl);
-      tl.segments[r.index] = { id: r.id, srcStart: r.srcStart, srcEnd: newSrcEnd };
-      return { ok: true, cutStart: editTime, cutEnd: r.editEnd };
-    }
-  }
-  return { ok: false };
+function sourceTimeOf(ranges, time, edge) {
+  const hit = ranges.find((r) => edge === "start" ? time < r.editEnd - NEAR : time <= r.editEnd + NEAR)
+    || ranges.at(-1);
+  return +(hit.srcStart + Math.max(0, Math.min(hit.dur, time - hit.editStart))).toFixed(3);
 }
 
-/**
- * Remove everything before (edge "start") or after (edge "end") `editTime`, across
- * as many segments as that covers, as one undo step.
- */
-export function trimEdge(tl, edge, editTime) {
+/** The kept window, in edited timeline seconds. */
+export function getTrim(tl) {
   const total = editedDuration(tl);
-  const from = edge === "start" ? editTime : 0;
-  const to = edge === "start" ? total : editTime;
-  if (total - (to - from) < 0.05 || to - from < 0.5) return { ok: false };
-  const kept = [];
+  const ranges = getSegmentRanges(tl);
+  const start = tl.trimIn == null ? 0 : editTimeOf(ranges, tl.trimIn, "start");
+  const end = tl.trimOut == null ? total : editTimeOf(ranges, tl.trimOut, "end");
+  if (end - start < 0.2) return { start: 0, end: total };
+  return { start: +start.toFixed(3), end: +end.toFixed(3) };
+}
+
+export function hasTrim(tl) {
+  if (!tl || !tl.segments.length) return false;
+  const { start, end } = getTrim(tl);
+  return start > 0.05 || end < editedDuration(tl) - 0.05;
+}
+
+function anchorTrim(tl, { start, end }) {
+  const ranges = getSegmentRanges(tl);
+  tl.trimIn = start > 0.05 ? sourceTimeOf(ranges, start, "start") : null;
+  tl.trimOut = end < editedDuration(tl) - 0.05 ? sourceTimeOf(ranges, end, "end") : null;
+}
+
+/** Move one end of the kept window to `editTime`, as one undo step. False when nothing moved. */
+export function setTrim(tl, edge, editTime) {
+  const total = editedDuration(tl);
+  const next = getTrim(tl);
+  const time = edge === "start"
+    ? Math.max(0, Math.min(editTime, next.end - MIN_KEPT))
+    : Math.min(total, Math.max(editTime, next.start + MIN_KEPT));
+  if (Math.abs(time - next[edge]) < 0.02) return false;
+  next[edge] = time;
+  pushUndo(tl);
+  anchorTrim(tl, next);
+  return true;
+}
+
+/** A copy holding only the kept window, for export. */
+export function trimmedTimeline(tl) {
+  const { start, end } = getTrim(tl);
+  const segments = [];
   for (const r of getSegmentRanges(tl)) {
-    const a = Math.max(r.editStart, from);
-    const b = Math.min(r.editEnd, to);
+    const a = Math.max(r.editStart, start);
+    const b = Math.min(r.editEnd, end);
     if (b - a < 0.05) continue;
-    kept.push({
+    segments.push({
       id: r.id,
       srcStart: +(r.srcStart + a - r.editStart).toFixed(3),
       srcEnd: +(r.srcStart + b - r.editStart).toFixed(3),
     });
   }
-  if (!kept.length) return { ok: false };
-  pushUndo(tl);
-  tl.segments = kept;
-  return edge === "start"
-    ? { ok: true, cutStart: 0, cutEnd: from }
-    : { ok: true, cutStart: to, cutEnd: total };
+  return { ...tl, segments, trimIn: null, trimOut: null, history: [] };
 }
 
 /**
@@ -219,9 +239,12 @@ export function deleteSegment(tl, index) {
 
 export function moveSegment(tl, from, to) {
   if (from === to || !tl.segments[from] || !tl.segments[to]) return false;
+  const kept = getTrim(tl);
   pushUndo(tl);
   const [segment] = tl.segments.splice(from, 1);
   tl.segments.splice(to, 0, segment);
+  // Reordering keeps the window where it was on the timeline.
+  anchorTrim(tl, kept);
   return true;
 }
 

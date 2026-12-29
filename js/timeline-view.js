@@ -50,14 +50,18 @@ export function bindTimelineView({ seek, move, select, trim }) {
     });
   }
 
-  const shade = document.createElement("i");
-  shade.className = "timeline-shade";
-  shade.hidden = true;
-  sheet.append(shade);
+  // Dimmed outside the kept window, framed inside it.
+  const [before, after, keep] = ["timeline-shade", "timeline-shade", "timeline-keep"].map((name) => {
+    const element = document.createElement("i");
+    element.className = name;
+    element.setAttribute("aria-hidden", "true");
+    sheet.append(element);
+    return element;
+  });
 
   const limit = (edge, time) => edge === "start"
-    ? Math.max(0, Math.min(time, model.duration - 0.5))
-    : Math.min(model.duration, Math.max(time, 0.5));
+    ? Math.max(0, Math.min(time, model.trim.end - 0.5))
+    : Math.min(model.duration, Math.max(time, model.trim.start + 0.5));
 
   const handles = ["start", "end"].map((edge) => {
     const handle = document.createElement("button");
@@ -66,7 +70,7 @@ export function bindTimelineView({ seek, move, select, trim }) {
     handle.addEventListener("pointerdown", (e) => {
       if (e.button !== 0 || drag || trimming) return;
       e.preventDefault();
-      const offset = timeAt(e.clientX) - (edge === "start" ? 0 : model.duration);
+      const offset = timeAt(e.clientX) - model.trim[edge];
       trimming = { edge, pointer: e.pointerId, startX: e.clientX, offset, time: null };
       handle.setPointerCapture(e.pointerId);
     });
@@ -76,7 +80,7 @@ export function bindTimelineView({ seek, move, select, trim }) {
       edgeScroll(e.clientX);
       // The finger grabbed somewhere inside the handle, not exactly on the edge.
       trimming.time = limit(edge, timeAt(e.clientX) - trimming.offset);
-      placeTrim(edge, trimming.time);
+      placeTrim({ ...model.trim, [edge]: trimming.time });
       seek(trimming.time);
     });
     handle.addEventListener("pointerup", (e) => {
@@ -87,31 +91,31 @@ export function bindTimelineView({ seek, move, select, trim }) {
     });
     handle.addEventListener("pointercancel", endTrim);
     handle.addEventListener("keydown", (e) => {
-      const inward = edge === "start" ? "ArrowRight" : "ArrowLeft";
-      if (e.key !== inward) return;
+      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
       e.preventDefault();
-      const step = e.shiftKey ? 1 : 0.5;
-      trim(edge, limit(edge, edge === "start" ? step : model.duration - step));
+      const step = (e.shiftKey ? 1 : 0.5) * (e.key === "ArrowLeft" ? -1 : 1);
+      trim(edge, limit(edge, model.trim[edge] + step));
     });
     sheet.append(handle);
     return handle;
   });
 
-  function placeTrim(edge, time) {
-    const handle = handles[edge === "start" ? 0 : 1];
-    handle.style.left = percent(time);
-    shade.hidden = false;
-    shade.style.left = percent(edge === "start" ? 0 : time);
-    shade.style.width = percent(edge === "start" ? time : model.duration - time);
+  function placeTrim({ start, end }) {
+    handles[0].style.left = percent(start);
+    handles[1].style.left = percent(end);
+    before.style.left = "0%";
+    before.style.width = percent(start);
+    after.style.left = percent(end);
+    after.style.width = percent(model.duration - end);
+    keep.style.left = percent(start);
+    keep.style.width = percent(end - start);
+    sheet.classList.toggle("is-trimmed", start > 0.05 || end < model.duration - 0.05);
   }
 
   function endTrim() {
     trimming = null;
-    shade.hidden = true;
-    handles[0].style.left = "0%";
-    handles[1].style.left = "100%";
+    placeTrim(model.trim);
   }
-  endTrim();
 
   function block(track, item) {
     const button = document.createElement("button");
@@ -240,7 +244,8 @@ export function bindTimelineView({ seek, move, select, trim }) {
     renderRuler();
     handles[0].setAttribute("aria-label", t("trimStartHandle"));
     handles[1].setAttribute("aria-label", t("trimEndHandle"));
-    for (const handle of handles) handle.hidden = !data.canTrim;
+    for (const element of [...handles, before, after, keep]) element.hidden = !data.canTrim;
+    placeTrim(data.trim);
     for (const [track, row] of Object.entries(rows)) {
       row.replaceChildren(...data[track].map((item) => block(track, item)));
       if (!data[track].length && data.actions[track]) {

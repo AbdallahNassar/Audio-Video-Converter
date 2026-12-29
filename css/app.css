@@ -1967,6 +1967,7 @@ textarea:focus {
 }
 .timeline-block.is-dragging { z-index: 1; opacity: 0.75; cursor: grabbing; }
 .timeline-add {
+  z-index: 1; /* stays readable above the trim shade */
   left: 0;
   max-width: 100%;
   padding-inline: 10px;
@@ -2008,36 +2009,55 @@ textarea:focus {
   background: var(--text);
   box-shadow: 0 0 0 2px var(--ground);
 }
-.timeline-lane.track-main .timeline-block:only-child { padding-inline: 24px; }
+.timeline-lane.track-main .timeline-block:only-child { padding-inline: 16px; }
+/* The handles are slim to look at; ::before keeps them easy to catch with a finger. */
 .timeline-trim {
   position: absolute;
   top: 30px;
   z-index: 1;
-  width: 22px;
+  width: 12px;
   height: 46px;
   padding: 0;
   border: 0;
-  border-radius: 6px;
+  border-radius: 6px 0 0 6px;
   background: var(--text);
   touch-action: none;
   cursor: ew-resize;
 }
+.timeline-trim::before { content: ""; position: absolute; inset: 0 -8px 0 -12px; }
 .timeline-trim::after {
   content: "";
   position: absolute;
-  inset: 14px 8px;
-  border-inline: 2px solid var(--ground);
+  top: 15px;
+  bottom: 15px;
+  left: 5px;
+  width: 2px;
+  border-radius: 1px;
+  background: var(--ground);
 }
-.timeline-trim.is-end { translate: -100% 0; }
-.timeline-trim[hidden] { display: none; }
-.timeline-shade {
+.timeline-trim.is-end { translate: -100% 0; border-radius: 0 6px 6px 0; }
+.timeline-trim.is-end::before { inset: 0 -12px 0 -8px; }
+.timeline-keep {
   position: absolute;
   top: 30px;
   height: 46px;
-  background: var(--ground);
-  opacity: 0.75;
+  border-block: 3px solid var(--text);
   pointer-events: none;
 }
+/* A trimmed window reads as in the iPhone's Photos: a yellow frame, dark outside, in both themes. */
+.timeline-sheet.is-trimmed .timeline-keep { border-color: #f5c518; }
+.timeline-sheet.is-trimmed .timeline-trim { background: #f5c518; }
+.timeline-sheet.is-trimmed .timeline-trim::after { background: #241c05; }
+/* What is left out stays on the timeline, dimmed, ready to be dragged back in. */
+.timeline-shade {
+  position: absolute;
+  top: 30px;
+  bottom: 0;
+  background: #000;
+  opacity: 0.6;
+  pointer-events: none;
+}
+.timeline-trim[hidden], .timeline-keep[hidden], .timeline-shade[hidden] { display: none; }
 .timeline-footer p { flex: 1 1 200px; margin: 0; color: var(--muted); font-size: 12px; }
 .timeline-zoom {
   display: inline-flex;

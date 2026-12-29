@@ -493,15 +493,22 @@ export function captionVisualStateKey(cues, timeSec, opts) {
     if (elapsed < fade) alphaBucket = Math.round((elapsed / fade) * 30);
     else if (remain < fade) alphaBucket = Math.round((remain / fade) * 30);
   }
-  let wordIdx = -1;
+  // The exporter repaints only when this key changes, so it must follow every highlight
+  // change, with the same word windows as the drawing below, in both languages.
+  let words = "";
   if (style.karaoke) {
-    const list = opts.langMode === "en" ? (cue.enWords || []) : (cue.words || []);
-    for (let i = 0; i < list.length; i++) {
-      if (timeSec >= list[i].start && timeSec <= list[i].end) { wordIdx = i; break; }
-      if (timeSec > list[i].end) wordIdx = i;
+    const lists = [];
+    if (opts.langMode !== "en") lists.push(cue.words);
+    if (opts.langMode !== "ar") lists.push(cue.enWords);
+    for (const list of lists) {
+      words += "|";
+      (list || []).forEach((word, i) => {
+        if (timeSec > word.end + 0.05) words += `s${i}`;
+        else if (timeSec >= word.start - 0.02) words += `a${i}`;
+      });
     }
   }
-  return `${cue.id}|${alphaBucket}|${wordIdx}`;
+  return `${cue.id}|${alphaBucket}${words}`;
 }
 
 /**
