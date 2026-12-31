@@ -4,6 +4,13 @@ import { DEFAULT_FRAMING, mediaRect } from "./framing.js";
 import { drawFrame, ensureFonts, renderJpeg, resolveTitlePos } from "./frame.js";
 import { t, getLang, setLang, fmtNum, applyTranslations } from "./i18n.js";
 import {
+  AUDIO_FORMATS,
+  AUDIO_QUALITIES,
+  suggestedAudioFilename,
+  extractAudioFromVideo,
+  summarizeBatchExtractErrors,
+} from "./audio-extract.js";
+import {
   CAPTION_STYLES,
   HIGHLIGHT_SWATCHES,
   POSITION_PRESETS,
@@ -135,9 +142,15 @@ function saveCapPos() {
   prefs.set(CAP_POS_KEY, JSON.stringify(state.captionPos));
 }
 
+const savedExtractFormat = prefs.get("extractFormat", "mp3");
+const savedExtractQuality = prefs.get("extractQuality", "medium");
+
 const state = {
-  sourceMode: "audio",      // "audio" | "video"
+  sourceMode: "audio",      // "audio" | "video" | "extract"
   audios: [],               // [{ file: File, title: string, shape: null|"landscape"|"portrait"|"both" }]
+  extractVideos: [],        // [File]
+  extractFormat: AUDIO_FORMATS.includes(savedExtractFormat) ? savedExtractFormat : AUDIO_FORMATS[0],
+  extractQuality: AUDIO_QUALITIES.includes(savedExtractQuality) ? savedExtractQuality : (AUDIO_QUALITIES[1] || AUDIO_QUALITIES[0]),
   audio: null,
   audioDuration: 0,
   videoFile: null,
@@ -201,12 +214,14 @@ function timelineSig(tl) {
   return tl.segments.map((s) => `${s.srcStart}-${s.srcEnd}`).join(",");
 }
 function currentActiveFileSig(mode = state.sourceMode) {
+  if (mode === "extract") return null;
   if (mode === "video") return fileSig(state.videoFile);
   if (state.audios.length === 1) return fileSig(state.audios[0].file);
   return null;
 }
 function saveActiveModeState() {
   const slot = modeStore[state.sourceMode];
+  if (!slot) return;
   slot.enabled = state.captionsEnabled;
   slot.cues = state.cues;
   slot.capLog = state.capLog;
@@ -219,6 +234,15 @@ function saveActiveModeState() {
 }
 function loadModeState(mode) {
   const slot = modeStore[mode];
+  if (!slot) {
+    state.captionsEnabled = false;
+    state.cues = [];
+    state.capLog = [];
+    state.timeline = null;
+    setAiStatus("", false);
+    setAiWarning("");
+    return;
+  }
   state.captionsEnabled = slot.enabled;
   state.cues = slot.cues;
   state.capLog = slot.capLog;
@@ -291,6 +315,7 @@ let lastSavedJson = "";
 
 function autosaveId() {
   const mode = state.sourceMode;
+  if (mode === "extract") return null;
   const file = mode === "video"
     ? state.videoPlayableFile && state.videoFile
     : state.audios.length === 1 && state.audios[0].file;
@@ -494,6 +519,7 @@ function refreshDynamicText() {
   buildStyleCards();
   renderAudioState();
   renderVideoState();
+  renderExtractState();
   renderBgAudioState();
   renderTimelineUi();
   renderCaptionPill();
@@ -587,7 +613,9 @@ function safeName(s) {
 }
 function errorMessage(err) {
   const kind = err && err.kind;
+  const code = err && err.code;
   const msg = String((err && err.message) || err || "");
+  if (kind === "no-audio-track" || code === "NO_AUDIO_TRACK") return t("videoNoAudio");
   if (kind === "not-audio") return getLang() === "en" ? "This file is not a valid audio/video recording." : "الملف ده مش تسجيل صوت أو فيديو سليم.";
   if (kind === "download") return getLang() === "en" ? "Internet is required once to load the video engine." : "محتاجين نت أول مرة بس عشان الأداة تتجهز.";
   if (/webcodecs-unsupported|h264-unsupported/i.test(msg)) {
@@ -598,6 +626,7 @@ function errorMessage(err) {
   if (/memory|OOM|allocation/i.test(msg)) {
     return getLang() === "en" ? "Not enough device memory for this file. Close other apps and try again." : "الموبايل مش مكفّي الملف ده. اقفل التطبيقات التانية وجرّب.";
   }
+  if (state.sourceMode === "extract") return t("extractFailed");
   return getLang() === "en" ? "Something went wrong while creating the video." : "حصلت مشكلة وإحنا بنعمل الفيديو.";
 }
 
@@ -656,10 +685,11 @@ function activeFramingShape() {
 }
 
 function getFraming(shape = activeFramingShape()) {
-  return state.framing[state.sourceMode][shape] || DEFAULT_FRAMING;
+  return (state.framing[state.sourceMode] && state.framing[state.sourceMode][shape]) || DEFAULT_FRAMING;
 }
 
 function updateFraming(changes, shape = activeFramingShape()) {
+  if (!state.framing[state.sourceMode]) return;
   state.framing[state.sourceMode][shape] = { ...getFraming(shape), ...changes };
   renderPreview();
 }
@@ -761,6 +791,7 @@ function drawVideoPreviewCanvas(capPosOverride = null) {
 
 let previewQueued = false;
 function renderPreview() {
+  if (state.sourceMode === "extract") return;
   queueAutosave();
   if (previewQueued) return;
   previewQueued = true;
@@ -1179,16 +1210,30 @@ function syncBatchCaptionsUi() {
 }
 
 function syncSourceMode() {
-  const isVid = state.sourceMode === "video";
-  $("audioSourceBlock").hidden = isVid;
+  const mode = state.sourceMode;
+  const isAudio = mode === "audio";
+  const isVid = mode === "video";
+  const isExtract = mode === "extract";
+  $("formView").dataset.mode = mode;
+  $("audioSourceBlock").hidden = !isAudio;
   $("videoSourceBlock").hidden = !isVid;
-  $("imageRowBlock").hidden = isVid;
-  $("textFieldsBlock").hidden = isVid;
-  $("shapeChoiceAudio").hidden = isVid;
+  $("extractSourceBlock").hidden = !isExtract;
+  $("groupExtractOptions").hidden = !isExtract;
+  $("groupPreview").hidden = isExtract;
+  $("groupTitleShape").hidden = isExtract;
+  $("groupExtras").hidden = isExtract;
+  $("imageRowBlock").hidden = !isAudio;
+  $("textFieldsBlock").hidden = !isAudio;
+  $("shapeChoiceAudio").hidden = !isAudio;
   $("shapeChoiceVideo").hidden = !isVid;
   $("groupTitleShapeText").textContent = isVid ? t("groupShapeOnly") : t("groupTitleShape");
   for (const r of document.querySelectorAll('input[name="sourceMode"]')) {
-    r.checked = r.value === state.sourceMode;
+    r.checked = r.value === mode;
+  }
+  if (isExtract) {
+    renderExtractState();
+    updateMakeButtonLabel();
+    return;
   }
   syncBatchCaptionsUi();
   updateMakeButtonLabel();
@@ -1206,7 +1251,7 @@ document.querySelectorAll('input[name="sourceMode"]').forEach((r) =>
     state.sourceMode = r.value;
     state.playTime = 0;
     loadModeState(state.sourceMode);
-    if (!state.timeline) {
+    if (state.sourceMode !== "extract" && !state.timeline) {
       const d = state.sourceMode === "video" ? state.videoDuration : (state.audios.length === 1 ? state.audioDuration : 0);
       state.timeline = d > 0 ? createTimeline(d) : null;
       state.capLog = [];
@@ -1355,6 +1400,8 @@ function syncRadios() {
   for (const r of document.querySelectorAll('input[name="textMode"]')) r.checked = r.value === state.textMode;
   for (const r of document.querySelectorAll('input[name="shape"]')) r.checked = r.value === state.shape;
   for (const r of document.querySelectorAll('input[name="videoShape"]')) r.checked = r.value === state.videoShape;
+  for (const r of document.querySelectorAll('input[name="extractFormat"]')) r.checked = r.value === state.extractFormat;
+  for (const r of document.querySelectorAll('input[name="extractQuality"]')) r.checked = r.value === state.extractQuality;
   syncTextFields();
 }
 document.querySelectorAll('input[name="textMode"]').forEach((r) =>
@@ -1519,6 +1566,17 @@ async function setAudios(files, { fromFolder = false } = {}) {
 }
 
 function updateMakeButtonLabel() {
+  if (state.sourceMode === "extract") {
+    const n = state.extractVideos.length;
+    if (n > 1) {
+      $("makeBtnLabel").textContent = getLang() === "en"
+        ? `Extract ${fmtNum(n)} Audio Files`
+        : `استخراج ${fmtNum(n)} ملفات صوت`;
+    } else {
+      $("makeBtnLabel").textContent = t("extractAudioBtn");
+    }
+    return;
+  }
   if (state.sourceMode === "audio" && state.audios.length > 1) {
     $("makeBtnLabel").textContent = getLang() === "en"
       ? `Create ${fmtNum(state.audios.length)} Videos`
@@ -1528,6 +1586,134 @@ function updateMakeButtonLabel() {
   }
 }
 
+/* ---------- Video to Audio mode ---------- */
+let extractAppendMode = false;
+$("pickExtractVideos").addEventListener("click", () => {
+  extractAppendMode = false;
+  $("extractVideoInput").value = "";
+  $("extractVideoInput").click();
+});
+$("addMoreExtractVideos").addEventListener("click", () => {
+  extractAppendMode = true;
+  $("extractVideoInput").value = "";
+  $("extractVideoInput").click();
+});
+$("extractVideoInput").addEventListener("change", () => {
+  const files = $("extractVideoInput").files ? [...$("extractVideoInput").files] : [];
+  if (!files.length) return;
+  const valid = files.filter((f) => isVideoFile(f));
+  if (!valid.length) {
+    hint(getLang() === "en" ? "Please choose one or more video files." : "اختار ملف فيديو واحد أو أكتر.");
+    return;
+  }
+  if (extractAppendMode && state.extractVideos.length) {
+    const seen = new Set(state.extractVideos.map(fileSig));
+    for (const f of valid) {
+      if (!seen.has(fileSig(f))) {
+        state.extractVideos.push(f);
+        seen.add(fileSig(f));
+      }
+    }
+  } else {
+    state.extractVideos = valid;
+  }
+  hint("");
+  renderExtractState();
+  warmEngine();
+});
+$("clearExtractVideos").addEventListener("click", () => {
+  state.extractVideos = [];
+  hint("");
+  renderExtractState();
+});
+document.querySelectorAll('input[name="extractFormat"]').forEach((r) =>
+  r.addEventListener("change", () => {
+    if (!AUDIO_FORMATS.includes(r.value)) return;
+    state.extractFormat = r.value;
+    prefs.set("extractFormat", r.value);
+    renderExtractState();
+  }));
+document.querySelectorAll('input[name="extractQuality"]').forEach((r) =>
+  r.addEventListener("change", () => {
+    if (!AUDIO_QUALITIES.includes(r.value)) return;
+    state.extractQuality = r.value;
+    prefs.set("extractQuality", r.value);
+  }));
+
+function extractStageLabel(stage) {
+  const key = String(stage || "").toLowerCase();
+  if (key.includes("load") || key.includes("download") || key.includes("prepare")) return t("extractStagePrepare");
+  if (key.includes("read") || key.includes("probe")) return t("extractStageRead");
+  if (key.includes("encode") || key.includes("convert") || key.includes("transcode")) return t("extractStageEncode");
+  if (key.includes("done") || key.includes("finish") || key.includes("final")) return t("extractStageDone");
+  return t("extractStageExtract");
+}
+
+function renderExtractState() {
+  const files = state.extractVideos;
+  const count = files.length;
+  $("pickExtractVideos").classList.toggle("is-set", count > 0);
+  $("pickExtractVideos").classList.remove("is-missing");
+  $("extractVideosAction").textContent = count > 0 ? t("changeAction") : t("pickAction");
+  $("extractTools").hidden = count === 0;
+  $("extractFormatHint").textContent = state.extractFormat === "m4a" ? t("extractHintM4a") : t("extractHintMp3");
+
+  if (count === 0) {
+    $("extractVideosValue").textContent = t("extractVideosEmpty");
+    $("extractListBox").hidden = true;
+    $("extractList").textContent = "";
+    updateMakeButtonLabel();
+    return;
+  }
+
+  $("extractVideosValue").textContent = count === 1
+    ? `${files[0].name} · ${fmtSize(files[0].size)}`
+    : (getLang() === "en" ? `${fmtNum(count)} videos selected` : `تم اختيار ${fmtNum(count)} فيديوهات`);
+
+  $("extractCount").textContent = getLang() === "en"
+    ? `${fmtNum(count)} ${count === 1 ? "video" : "videos"} ready`
+    : (count === 1 ? "فيديو واحد جاهز للاستخراج" : `${fmtNum(count)} فيديوهات جاهزة للاستخراج`);
+
+  const list = $("extractList");
+  list.textContent = "";
+  files.forEach((file, idx) => {
+    const li = document.createElement("li");
+    li.className = "batch-item";
+    const row = document.createElement("div");
+    row.className = "batch-row";
+
+    const num = document.createElement("span");
+    num.className = "batch-idx";
+    num.textContent = fmtNum(idx + 1);
+
+    const info = document.createElement("div");
+    info.className = "extract-item-info";
+    const nameEl = document.createElement("span");
+    nameEl.className = "batch-name";
+    nameEl.textContent = file.name;
+    const targetEl = document.createElement("span");
+    targetEl.className = "extract-item-target";
+    targetEl.textContent = `→ ${suggestedAudioFilename(file.name, state.extractFormat)} · ${fmtSize(file.size)}`;
+    info.append(nameEl, targetEl);
+
+    const rm = document.createElement("button");
+    rm.type = "button";
+    rm.className = "batch-rm";
+    rm.setAttribute("aria-label", getLang() === "en" ? `Remove ${file.name}` : `حذف ${file.name}`);
+    rm.textContent = "×";
+    rm.addEventListener("click", () => {
+      state.extractVideos.splice(idx, 1);
+      renderExtractState();
+    });
+
+    row.append(num, info, rm);
+    li.append(row);
+    list.append(li);
+  });
+  $("extractListBox").hidden = false;
+  updateMakeButtonLabel();
+}
+
 async function renderAudioState() {
   const count = state.audios.length;
   state.audio = count ? state.audios[0].file : null;
@@ -1535,7 +1721,6 @@ async function renderAudioState() {
   $("pickAudio").classList.remove("is-missing");
   $("audioAction").textContent = count > 0 ? t("changeAction") : t("pickAction");
   $("clearAudios").hidden = count <= 1;
-  setSaveLink("saveAudio", count === 1 ? state.audios[0].file : null);
   syncBatchCaptionsUi();
 
   if (count === 0) {
@@ -3034,7 +3219,14 @@ async function make() {
     return;
   }
 
-  if (state.sourceMode === "video") {
+  if (state.sourceMode === "extract") {
+    if (!state.extractVideos.length) {
+      $("pickExtractVideos").classList.add("is-missing");
+      hint(t("extractNeedVideo"));
+      $("pickExtractVideos").focus();
+      return;
+    }
+  } else if (state.sourceMode === "video") {
     if (!state.videoFile) {
       $("pickVideo").classList.add("is-missing");
       hint(getLang() === "en" ? "Choose a video file first." : "اختار ملف الفيديو الأول.");
@@ -3062,7 +3254,7 @@ async function make() {
   }
 
   // A2: Refuse to export while captions are active and contain unedited sample lines
-  if (isCaptionsActive() && hasSampleCues(state.cues)) {
+  if (state.sourceMode !== "extract" && isCaptionsActive() && hasSampleCues(state.cues)) {
     hint(t("capSampleExportBlocked"));
     $("captionsCard").open = true;
     $("captionsCard").scrollIntoView({ behavior: "smooth", block: "center" });
@@ -3081,7 +3273,9 @@ async function make() {
   keepAwake(true);
 
   try {
-    if (state.sourceMode === "video") {
+    if (state.sourceMode === "extract") {
+      await runExtractAudio(my);
+    } else if (state.sourceMode === "video") {
       await runVideoProject(my);
     } else if (state.audios.length > 1) {
       await runBatch(my, visibleShapes());
@@ -3768,6 +3962,8 @@ async function runBatch(my, shapes) {
       ? `جاهز ${fmtNum(succeeded.length)} فيديوهات`
       : `خلص ${fmtNum(succeeded.length)} من ${fmtNum(total)}`);
 
+  $("doneNote").textContent = t("doneNote");
+  $("newBtn").textContent = t("newVideo");
   const saveAll = $("saveAllBtn");
   if (allDownloads.length > 1) {
     saveAll.hidden = false;
@@ -3806,9 +4002,281 @@ $("cancelBtn").addEventListener("click", () => {
   hint(getLang() === "en" ? "Cancelled. You can start again anytime." : "اتلغى. تقدر تبدأ تاني وقت ما تحب.");
 });
 
+async function runExtractAudio(my) {
+  const files = [...state.extractVideos];
+  const total = files.length;
+  const format = state.extractFormat;
+  const quality = state.extractQuality;
+  const formatUpper = format.toUpperCase();
+
+  const ac = new AbortController();
+  activeAborts.add(ac);
+
+  try {
+    if (total === 1) {
+      const file = files[0];
+      $("workTitle").textContent = t("extractWorkingSingle");
+      $("batchStatus").hidden = false;
+      $("batchStatus").textContent = `${file.name} → ${formatUpper}`;
+      $("batchQueue").hidden = true;
+      $("steps").hidden = false;
+      const ol = $("steps");
+      ol.textContent = "";
+      const stepLi = document.createElement("li");
+      stepLi.className = "now";
+      stepLi.textContent = t("extractStageExtract");
+      ol.append(stepLi);
+
+      const res = await extractAudioFromVideo({
+        file,
+        format,
+        quality,
+        signal: ac.signal,
+        onProgress: ({ ratio = 0, stage = "" } = {}) => {
+          if (my !== job || ac.signal.aborted) return;
+          setProgress(ratio);
+          stepLi.textContent = extractStageLabel(stage);
+        },
+      });
+      if (my !== job || ac.signal.aborted) return;
+      stepLi.className = "done";
+      setProgress(1);
+
+      const box = $("results");
+      box.textContent = "";
+      box.append(buildAudioResultCard(res));
+      $("doneTitle").textContent = t("extractDoneSingle");
+      $("doneNote").textContent = t("extractDoneNote");
+      $("newBtn").textContent = t("extractNewBtn");
+      $("saveAllBtn").hidden = true;
+      show("doneView");
+      return;
+    }
+
+    // Batch Video to Audio
+    $("workTitle").textContent = getLang() === "en"
+      ? `Extracting audio from ${fmtNum(total)} videos…`
+      : `بنستخرج صوت ${fmtNum(total)} فيديوهات…`;
+    $("steps").hidden = true;
+    $("batchStatus").hidden = false;
+    $("batchQueue").hidden = false;
+    $("batchQueue").textContent = "";
+
+    const items = files.map((file, idx) => {
+      const item = {
+        idx,
+        file,
+        title: file.name,
+        status: "queued",
+        progress: 0,
+        result: null,
+        url: null,
+        error: null,
+        el: null,
+      };
+      $("batchQueue").append(buildQueueCard(item));
+      return item;
+    });
+
+    const paintSummary = () => {
+      if (my !== job) return;
+      const overall = items.reduce((a, it) => a + it.progress, 0) / total;
+      setProgress(overall);
+      const doneCount = items.filter((it) => it.status === "done").length;
+      const activeIdx = items.findIndex((it) => it.status === "working");
+      $("batchStatus").textContent = activeIdx >= 0
+        ? (getLang() === "en"
+          ? `${fmtNum(doneCount)} of ${fmtNum(total)} done · ${formatUpper}`
+          : `خلص ${fmtNum(doneCount)} من ${fmtNum(total)} · ${formatUpper}`)
+        : (getLang() === "en" ? `${fmtNum(doneCount)} of ${fmtNum(total)} done` : `خلص ${fmtNum(doneCount)} من ${fmtNum(total)}`);
+    };
+    paintSummary();
+
+    for (const item of items) {
+      if (my !== job || ac.signal.aborted) return;
+      item.status = "working";
+      item.el.li.className = "q-item is-working";
+      item.el.badge.textContent = getLang() === "en" ? "Working…" : "شغّال…";
+      item.el.meta.hidden = false;
+      item.el.bar.hidden = false;
+      item.el.stageEl.textContent = t("extractStageExtract");
+      item.el.pctEl.textContent = `${fmtNum(0)}%`;
+      paintSummary();
+
+      try {
+        const res = await extractAudioFromVideo({
+          file: item.file,
+          format,
+          quality,
+          signal: ac.signal,
+          onProgress: ({ ratio = 0, stage = "" } = {}) => {
+            if (my !== job || ac.signal.aborted) return;
+            item.progress = Math.max(0, Math.min(1, ratio));
+            const pct = Math.round(item.progress * 100);
+            item.el.stageEl.textContent = extractStageLabel(stage);
+            item.el.pctEl.textContent = `${fmtNum(pct)}%`;
+            item.el.fill.style.width = `${pct}%`;
+            paintSummary();
+          },
+        });
+        if (my !== job || ac.signal.aborted) return;
+
+        const url = URL.createObjectURL(res.blob);
+        state.results.push({ url, fileName: res.filename });
+        item.result = res;
+        item.url = url;
+        item.status = "done";
+        item.progress = 1;
+        item.el.li.className = "q-item is-done";
+        item.el.badge.textContent = getLang() === "en" ? "Ready" : "جاهز";
+        item.el.meta.hidden = true;
+        item.el.bar.hidden = true;
+
+        const save = document.createElement("a");
+        save.className = "btn btn-primary";
+        save.href = url;
+        save.download = res.filename;
+        save.textContent = `${t("saveAudioOnPhone")} (${fmtSize(res.blob.size)})`;
+        item.el.actions.append(save);
+        item.el.actions.hidden = false;
+        paintSummary();
+      } catch (err) {
+        if (my !== job || ac.signal.aborted) return;
+        console.error("[extract] item failed:", item.file.name, err);
+        item.status = "error";
+        item.progress = 1;
+        item.error = errorMessage(err);
+        item.el.li.className = "q-item is-error";
+        item.el.badge.textContent = getLang() === "en" ? "Failed" : "ما استخرجش";
+        item.el.meta.hidden = true;
+        item.el.bar.hidden = true;
+        item.el.errEl.textContent = item.error;
+        item.el.errEl.hidden = false;
+        paintSummary();
+      }
+    }
+
+    if (my !== job || ac.signal.aborted) return;
+    setProgress(1);
+    const succeeded = items.filter((it) => it.status === "done" && it.result);
+    if (!succeeded.length) {
+      const batchFailure = summarizeBatchExtractErrors(
+        items.map((it) => ({ name: it.file.name, error: it.error })),
+        t("extractFailed"),
+      );
+      const batchErr = new Error("extract-all-failed");
+      batchErr.batchSummary = batchFailure.summary;
+      batchErr.batchItems = batchFailure.items;
+      showError(batchErr);
+      return;
+    }
+
+    const box = $("results");
+    box.textContent = "";
+    const allDownloads = [];
+    for (const it of succeeded) {
+      allDownloads.push({ url: it.url, fileName: it.result.filename });
+      box.append(buildAudioResultCard(it.result, { existingUrl: it.url }));
+    }
+    $("doneTitle").textContent = getLang() === "en"
+      ? `${fmtNum(succeeded.length)} audio files ready`
+      : (succeeded.length === total
+        ? `جاهز ${fmtNum(succeeded.length)} ملفات صوت`
+        : `خلص ${fmtNum(succeeded.length)} من ${fmtNum(total)}`);
+    $("doneNote").textContent = t("extractDoneNote");
+    $("newBtn").textContent = t("extractNewBtn");
+
+    const saveAll = $("saveAllBtn");
+    if (allDownloads.length > 1) {
+      saveAll.hidden = false;
+      saveAll.textContent = `${t("saveAllAudio")} (${fmtNum(allDownloads.length)})`;
+      saveAll.onclick = () => triggerBatchDownload(allDownloads);
+    } else {
+      saveAll.hidden = true;
+    }
+    show("doneView");
+  } finally {
+    activeAborts.delete(ac);
+  }
+}
+
+function buildAudioResultCard(res, { existingUrl = null } = {}) {
+  const fileName = res.filename || suggestedAudioFilename("audio", res.format || state.extractFormat);
+  const url = existingUrl || URL.createObjectURL(res.blob);
+  if (!existingUrl) state.results.push({ url, fileName });
+
+  const card = document.createElement("article");
+  card.className = "result result-audio";
+
+  const meta = document.createElement("div");
+  meta.className = "result-meta";
+  const h = document.createElement("h3");
+  const size = document.createElement("small");
+  size.textContent = ` (${fmtSize(res.blob.size)})`;
+  h.append(fileName, size);
+  meta.append(h);
+
+  const badge = document.createElement("span");
+  badge.className = "result-badge";
+  const fmtUpper = String(res.format || state.extractFormat).toUpperCase();
+  badge.textContent = res.copiedStream ? `${fmtUpper} · ${t("extractCopiedBadge")}` : fmtUpper;
+  meta.append(badge);
+
+  const audio = document.createElement("audio");
+  audio.src = url;
+  audio.controls = true;
+  audio.preload = "metadata";
+
+  const actions = document.createElement("div");
+  actions.className = "actions";
+  const save = document.createElement("a");
+  save.className = "btn btn-primary";
+  save.href = url;
+  save.download = fileName;
+  save.textContent = t("saveAudioOnPhone");
+  actions.append(save);
+
+  if (typeof navigator.canShare === "function") {
+    const file = new File([res.blob], fileName, { type: res.mimeType || "audio/mpeg" });
+    if (navigator.canShare({ files: [file] })) {
+      const share = document.createElement("button");
+      share.type = "button";
+      share.className = "btn btn-quiet";
+      share.textContent = t("share");
+      share.addEventListener("click", () => navigator.share({ files: [file], title: fileName }).catch(() => {}));
+      actions.append(share);
+    }
+  }
+
+  card.append(meta, audio, actions);
+  return card;
+}
+
 function showError(err) {
   console.error(err);
-  $("errorText").textContent = errorMessage(err);
+  $("errorTitle").textContent = state.sourceMode === "extract" ? t("extractErrorTitle") : t("errorTitle");
+  $("errorText").textContent = err?.batchSummary || errorMessage(err);
+  const list = $("errorList");
+  if (list) {
+    list.textContent = "";
+    const batchItems = Array.isArray(err?.batchItems) ? err.batchItems : [];
+    for (const item of batchItems) {
+      const li = document.createElement("li");
+      li.className = "error-list-item";
+      if (item.name) {
+        const nameEl = document.createElement("span");
+        nameEl.className = "error-list-name";
+        nameEl.textContent = item.name;
+        li.append(nameEl);
+      }
+      const reasonEl = document.createElement("span");
+      reasonEl.className = "error-list-reason";
+      reasonEl.textContent = item.reason;
+      li.append(reasonEl);
+      list.append(li);
+    }
+    list.hidden = batchItems.length === 0;
+  }
   // Shown so a screenshot of this screen says where it broke.
   const source = state.sourceMode === "video" && state.videoFile
     ? `${state.videoWidth}x${state.videoHeight} ${Math.round(state.videoDuration)}s ${fmtSize(state.videoFile.size)}` : "";
@@ -3821,7 +4289,7 @@ $("retryBtn").addEventListener("click", () => show("formView"));
 
 function clearResults() {
   for (const box of [$("results"), $("workResults")]) {
-    for (const v of box.querySelectorAll("video")) { v.removeAttribute("src"); v.load(); }
+    for (const v of box.querySelectorAll("video, audio")) { v.removeAttribute("src"); v.load(); }
     box.textContent = "";
   }
   $("workResults").hidden = true;
@@ -3883,6 +4351,8 @@ function showResultCards(cards, shapes) {
     const card = cards.get(s);
     if (card) box.append(card);
   }
+  $("doneNote").textContent = t("doneNote");
+  $("newBtn").textContent = t("newVideo");
   $("workResults").hidden = true;
   show("doneView");
 }
@@ -3895,6 +4365,7 @@ $("newBtn").addEventListener("click", () => {
   state.audios = [];
   state.audio = null;
   state.audioDuration = 0;
+  state.extractVideos = [];
   videoLoad?.abort();
   previewVideoEl.removeAttribute("src");
   previewVideoEl.load();
@@ -3915,6 +4386,7 @@ $("newBtn").addEventListener("click", () => {
   $("title").value = "";
   renderAudioState();
   renderVideoState();
+  renderExtractState();
   renderTimelineUi();
   renderBgAudioState();
   renderPreview();
