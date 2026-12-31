@@ -1,5 +1,5 @@
 // Offline app shell + separate WASM core cache + Android "share to" target.
-const SHELL_CACHE = "dv-v20";
+const SHELL_CACHE = "dv-v21";
 const CORE_CACHE = "dv-core-0.12.9";
 const SHARE_CACHE = "dv-share";
 

@@ -87,6 +87,36 @@ function parseProbe(log) {
   };
 }
 
+/**
+ * Return true when an FFmpeg Audio stream description indicates AAC audio,
+ * which can be stream-copied directly into an M4A container.
+ * @param {string} audioLine
+ * @returns {boolean}
+ */
+export function isAacAudioStream(audioLine) {
+  return /^\s*aac\b/i.test(String(audioLine || ""));
+}
+
+/**
+ * Summarize an all-failed extraction batch while preserving every file's
+ * localized failure reason.
+ * @param {Array<{ name?: string, error?: string, reason?: string }>} failedItems
+ * @param {string} fallbackMessage
+ * @returns {{ summary: string, items: Array<{ name: string, reason: string }> }}
+ */
+export function summarizeBatchExtractErrors(failedItems, fallbackMessage) {
+  const fallback = String(fallbackMessage || "").trim();
+  const items = (Array.isArray(failedItems) ? failedItems : [])
+    .map((it) => ({
+      name: String(it?.name || "").trim(),
+      reason: String(it?.error || it?.reason || "").trim() || fallback,
+    }))
+    .filter((it) => it.name || it.reason);
+  const uniqueReasons = [...new Set(items.map((it) => it.reason).filter(Boolean))];
+  const summary = uniqueReasons.length === 1 ? uniqueReasons[0] : fallback;
+  return { summary, items };
+}
+
 function lastLogLine(log) {
   const lines = String(log || "")
     .split(/\r?\n/)
@@ -433,30 +463,32 @@ export async function extractAudioFromVideo({
     let outputBytes = null;
 
     if (fmt === "m4a") {
-      report(0, "extracting");
-      const copyArgs = buildExtractAudioArgs({
-        inputName: staged.path,
-        outputName: outPath,
-        format: "m4a",
-        quality: qual,
-        copyAudio: true,
-      });
-      const copyResult = await execWithAbort(inst, copyArgs, {
-        duration: probe.duration,
-        onTime: (r) => report(r, "extracting"),
-        signal,
-        onTerminate: markTerminated,
-      });
+      if (isAacAudioStream(probe.audioLine)) {
+        report(0, "extracting");
+        const copyArgs = buildExtractAudioArgs({
+          inputName: staged.path,
+          outputName: outPath,
+          format: "m4a",
+          quality: qual,
+          copyAudio: true,
+        });
+        const copyResult = await execWithAbort(inst, copyArgs, {
+          duration: probe.duration,
+          onTime: (r) => report(r, "extracting"),
+          signal,
+          onTerminate: markTerminated,
+        });
 
-      if (copyResult.code === 0) {
-        try {
-          const bytes = await inst.readFile(outPath);
-          if (bytes && bytes.byteLength > 0) {
-            outputBytes = bytes;
-            copiedStream = true;
+        if (copyResult.code === 0) {
+          try {
+            const bytes = await inst.readFile(outPath);
+            if (bytes && bytes.byteLength > 0) {
+              outputBytes = bytes;
+              copiedStream = true;
+            }
+          } catch {
+            outputBytes = null;
           }
-        } catch {
-          outputBytes = null;
         }
       }
 

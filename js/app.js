@@ -8,6 +8,7 @@ import {
   AUDIO_QUALITIES,
   suggestedAudioFilename,
   extractAudioFromVideo,
+  summarizeBatchExtractErrors,
 } from "./audio-extract.js";
 import {
   CAPTION_STYLES,
@@ -4159,7 +4160,14 @@ async function runExtractAudio(my) {
     setProgress(1);
     const succeeded = items.filter((it) => it.status === "done" && it.result);
     if (!succeeded.length) {
-      showError(new Error("extract-all-failed"));
+      const batchFailure = summarizeBatchExtractErrors(
+        items.map((it) => ({ name: it.file.name, error: it.error })),
+        t("extractFailed"),
+      );
+      const batchErr = new Error("extract-all-failed");
+      batchErr.batchSummary = batchFailure.summary;
+      batchErr.batchItems = batchFailure.items;
+      showError(batchErr);
       return;
     }
 
@@ -4247,7 +4255,28 @@ function buildAudioResultCard(res, { existingUrl = null } = {}) {
 function showError(err) {
   console.error(err);
   $("errorTitle").textContent = state.sourceMode === "extract" ? t("extractErrorTitle") : t("errorTitle");
-  $("errorText").textContent = errorMessage(err);
+  $("errorText").textContent = err?.batchSummary || errorMessage(err);
+  const list = $("errorList");
+  if (list) {
+    list.textContent = "";
+    const batchItems = Array.isArray(err?.batchItems) ? err.batchItems : [];
+    for (const item of batchItems) {
+      const li = document.createElement("li");
+      li.className = "error-list-item";
+      if (item.name) {
+        const nameEl = document.createElement("span");
+        nameEl.className = "error-list-name";
+        nameEl.textContent = item.name;
+        li.append(nameEl);
+      }
+      const reasonEl = document.createElement("span");
+      reasonEl.className = "error-list-reason";
+      reasonEl.textContent = item.reason;
+      li.append(reasonEl);
+      list.append(li);
+    }
+    list.hidden = batchItems.length === 0;
+  }
   // Shown so a screenshot of this screen says where it broke.
   const source = state.sourceMode === "video" && state.videoFile
     ? `${state.videoWidth}x${state.videoHeight} ${Math.round(state.videoDuration)}s ${fmtSize(state.videoFile.size)}` : "";

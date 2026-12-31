@@ -5,6 +5,8 @@ import {
   AUDIO_FORMATS,
   AUDIO_QUALITIES,
   buildExtractAudioArgs,
+  isAacAudioStream,
+  summarizeBatchExtractErrors,
   suggestedAudioFilename,
   extractAudioFromVideo,
 } from "../js/audio-extract.js";
@@ -339,5 +341,79 @@ describe("extractAudioFromVideo", () => {
     );
     assert.equal(fake.files.size, 0);
     assert.equal(fake.dirs.size, 0);
+  });
+});
+
+
+describe("isAacAudioStream", () => {
+  it("recognizes AAC streams and rejects non-AAC codecs", () => {
+    assert.equal(isAacAudioStream("aac (LC) (mp4a / 0x6134706D), 48000 Hz, stereo, fltp, 128 kb/s"), true);
+    assert.equal(isAacAudioStream("AAC (HE-AAC), 44100 Hz, stereo"), true);
+    assert.equal(isAacAudioStream("opus (Opus / 0x7375704F), 48000 Hz, stereo, fltp"), false);
+    assert.equal(isAacAudioStream("vorbis, 48000 Hz, stereo, fltp"), false);
+    assert.equal(isAacAudioStream("mp3, 44100 Hz, stereo, fltp, 128 kb/s"), false);
+    assert.equal(isAacAudioStream(""), false);
+  });
+});
+
+describe("M4A non-AAC encoding", () => {
+  it("encodes non-AAC (Opus) input as AAC instead of stream-copying into M4A", async () => {
+    const fake = createFakeFFmpeg({
+      probeLog: "Duration: 00:00:05.00\nStream #0:0: Video: vp9\nStream #0:1: Audio: opus, 48000 Hz, stereo, fltp",
+      execHandler: ({ args, files }) => {
+        // Even if the muxer would accept -c:a copy, Opus must be encoded as AAC.
+        const out = args[args.length - 1];
+        files.set(out, new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112]));
+        return 0;
+      },
+    });
+    const stages = [];
+    const res = await extractAudioFromVideo({
+      file: makeFakeVideoFile("clip.webm"),
+      format: "m4a",
+      quality: "medium",
+      onProgress: ({ stage }) => stages.push(stage),
+      _createFFmpeg: async () => fake,
+    });
+    assert.equal(res.copiedStream, false);
+    assert.equal(res.format, "m4a");
+    const nonProbeCalls = fake.calls.filter((args) => args.includes("-vn"));
+    assert.equal(nonProbeCalls.length, 1);
+    assert.equal(nonProbeCalls[0].includes("copy"), false);
+    assert.equal(nonProbeCalls[0].includes("aac"), true);
+    assert.equal(nonProbeCalls[0].includes("192k"), true);
+    assert.ok(stages.includes("encoding"));
+  });
+});
+
+describe("summarizeBatchExtractErrors", () => {
+  it("uses the shared localized reason when every failed file has the same cause", () => {
+    const out = summarizeBatchExtractErrors(
+      [
+        { name: "silent-1.mp4", error: "الفيديو ده مفيهوش صوت." },
+        { name: "silent-2.mp4", error: "الفيديو ده مفيهوش صوت." },
+      ],
+      "معرفناش نستخرج الصوت من الفيديو ده. جرّب ملف تاني.",
+    );
+    assert.equal(out.summary, "الفيديو ده مفيهوش صوت.");
+    assert.deepEqual(out.items, [
+      { name: "silent-1.mp4", reason: "الفيديو ده مفيهوش صوت." },
+      { name: "silent-2.mp4", reason: "الفيديو ده مفيهوش صوت." },
+    ]);
+  });
+
+  it("keeps each file's distinct localized reason when failures are mixed", () => {
+    const out = summarizeBatchExtractErrors(
+      [
+        { name: "silent.mp4", error: "This video has no audio track." },
+        { name: "corrupt.mov", error: "Could not take the sound out of this video. Try another file." },
+      ],
+      "Could not take the sound out of this video. Try another file.",
+    );
+    assert.equal(out.summary, "Could not take the sound out of this video. Try another file.");
+    assert.deepEqual(out.items, [
+      { name: "silent.mp4", reason: "This video has no audio track." },
+      { name: "corrupt.mov", reason: "Could not take the sound out of this video. Try another file." },
+    ]);
   });
 });
