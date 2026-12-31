@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>صانع الفيديو — Video Creator</title>
-<meta name="description" content="اصنع فيديوهات احترافية بكابشنز تلقائية بالـ AI، قص وتقطيع، وصوت خلفي على جهازك.">
+<title>فيديو ميكر — Video Maker</title>
+<meta name="description" content="فيديو ميكر: اصنع فيديوهات من صوت وصورة، عدّل فيديوهاتك بكابشنز تلقائية وصوت خلفي، أو استخرج الصوت من أي فيديو على جهازك.">
 <meta name="theme-color" content="#1c1612" media="(prefers-color-scheme: dark)">
 <meta name="theme-color" content="#145a3a" media="(prefers-color-scheme: light)">
 <link rel="manifest" href="manifest.webmanifest">
@@ -34,7 +34,7 @@
       <span id="langLabel" data-i18n="langToggle">EN</span>
     </button>
     <h1 class="brand">
-      <button type="button" class="brand-btn" id="homeBtn" data-i18n="brand" data-i18n-aria="brandAria" aria-label="صانع الفيديو — الرجوع للرئيسية">صانع الفيديو</button>
+      <button type="button" class="brand-btn" id="homeBtn" data-i18n="brand" data-i18n-aria="brandAria" aria-label="فيديو ميكر — الرجوع للرئيسية">فيديو ميكر</button>
     </h1>
     <button class="theme-toggle" id="themeToggle" type="button" data-i18n-aria="themeAria" aria-label="غيّر الألوان">
       <svg class="i i-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.5"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8"/></svg>
@@ -58,9 +58,10 @@
         <!-- Source mode switcher -->
         <fieldset class="choice">
           <legend data-i18n="sourceLegend">هتبدأ بإيه؟</legend>
-          <div class="seg seg-two" role="radiogroup">
-            <label><input type="radio" name="sourceMode" value="audio" checked><span><b data-i18n="sourceAudioTitle">صوت + صورة</b><small data-i18n="sourceAudioSub">تحويل تسجيل لفيديو</small></span></label>
-            <label><input type="radio" name="sourceMode" value="video"><span><b data-i18n="sourceVideoTitle">فيديو جاهز</b><small data-i18n="sourceVideoSub">كابشنز وصوت خلفي</small></span></label>
+          <div class="seg seg-modes" role="radiogroup">
+            <label><input type="radio" name="sourceMode" value="audio" checked><span><b data-i18n="sourceAudioTitle">صوت + صورة</b><small data-i18n="sourceAudioSub">تسجيل لفيديو</small></span></label>
+            <label><input type="radio" name="sourceMode" value="video"><span><b data-i18n="sourceVideoTitle">تعديل فيديو</b><small data-i18n="sourceVideoSub">كابشنز وقص وصوت</small></span></label>
+            <label><input type="radio" name="sourceMode" value="extract"><span><b data-i18n="sourceExtractTitle">فيديو لصوت</b><small data-i18n="sourceExtractSub">استخراج MP3 / M4A</small></span></label>
           </div>
         </fieldset>
 
@@ -79,7 +80,6 @@
               <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
               <span data-i18n="pickFolder">اختار مجلد كامل</span>
             </button>
-            <a class="link audio-tool-btn" id="saveAudio" hidden data-i18n="saveAudioFile">حفظ ملف الصوت</a>
             <button type="button" class="link audio-tool-btn" id="clearAudios" hidden data-i18n="clearAll">مسح الكل</button>
           </div>
           <input type="file" id="audioInput" accept="audio/*,video/*,.mp4,.mov,.m4a,.mp3,.ogg,.opus,.amr,.wav,.aac,.wma,.flac,.webm" multiple hidden>
@@ -112,7 +112,7 @@
 
           <details class="alt-pick">
             <summary data-i18n="altPickSummary">الأسماء مش ظاهرة في شاشة اختيار الملفات؟</summary>
-            <p data-i18n="altPickBody">الشاشة دي بتاعة الموبايل نفسه، وبتطلع من غير أسماء في بعض موبايلات شاومي (HyperOS)، ومش من التطبيق. تقدر تستغنى عنها: افتح التسجيل من تطبيق التسجيلات أو مدير الملفات واضغط «مشاركة» واختار «صانع الفيديو»، وهيتفتح هنا جاهز. نفس الطريقة تنفع للصورة.</p>
+            <p data-i18n="altPickBody">الشاشة دي بتاعة الموبايل نفسه، وبتطلع من غير أسماء في بعض موبايلات شاومي (HyperOS)، ومش من التطبيق. تقدر تستغنى عنها: افتح التسجيل من تطبيق التسجيلات أو مدير الملفات واضغط «مشاركة» واختار «فيديو ميكر»، وهيتفتح هنا جاهز. نفس الطريقة تنفع للصورة.</p>
           </details>
         </div>
 
@@ -129,6 +129,58 @@
           <input type="file" id="videoInput" accept="video/*,.mp4,.mov,.webm,.m4v" hidden>
           <p class="status-line" id="videoStatus" role="status" hidden></p>
         </div>
+
+        <!-- VIDEO TO AUDIO SOURCE PICKER -->
+        <div id="extractSourceBlock" class="stack" hidden>
+          <button class="row" id="pickExtractVideos" type="button">
+            <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18V5l11-2v13"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="16" r="2.5"/></svg>
+            <span class="row-text">
+              <span class="row-label" data-i18n="extractVideosLabel">فيديوهات الجهاز</span>
+              <span class="row-value" id="extractVideosValue" data-i18n="extractVideosEmpty">اضغط واختار فيديو واحد أو أكتر</span>
+            </span>
+            <span class="row-action" id="extractVideosAction" data-i18n="pickAction">اختار</span>
+          </button>
+          <div class="audio-tools" id="extractTools" hidden>
+            <button type="button" class="link audio-tool-btn" id="addMoreExtractVideos" data-i18n="extractAddMore">+ أضف فيديوهات</button>
+            <button type="button" class="link audio-tool-btn" id="clearExtractVideos" data-i18n="clearAll">مسح الكل</button>
+          </div>
+          <input type="file" id="extractVideoInput" accept="video/*,.mp4,.mov,.webm,.m4v,.mkv,.avi,.3gp" multiple hidden>
+
+          <div class="batch-box" id="extractListBox" hidden>
+            <div class="batch-head">
+              <span class="field-label" id="extractCount"></span>
+            </div>
+            <ul class="batch-list extract-list" id="extractList"></ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- GROUP 2 (EXTRACT MODE): AUDIO EXTRACTION OPTIONS -->
+    <section class="group-panel" id="groupExtractOptions" aria-labelledby="groupExtractOptionsHeading" hidden>
+      <h2 class="group-head" id="groupExtractOptionsHeading">
+        <span class="group-badge" aria-hidden="true"></span>
+        <span data-i18n="groupExtractOptions">إعدادات الصوت</span>
+      </h2>
+      <div class="group-body">
+        <fieldset class="choice">
+          <legend data-i18n="extractFormatLegend">صيغة الصوت</legend>
+          <div class="seg seg-two" role="radiogroup">
+            <label><input type="radio" name="extractFormat" value="mp3" checked><span><b>MP3</b><small data-i18n="extractFormatMp3Sub">يشتغل على كل الأجهزة</small></span></label>
+            <label><input type="radio" name="extractFormat" value="m4a"><span><b>M4A</b><small data-i18n="extractFormatM4aSub">سريع وحجم أصغر</small></span></label>
+          </div>
+        </fieldset>
+
+        <fieldset class="choice">
+          <legend data-i18n="extractQualityLegend">جودة الصوت</legend>
+          <div class="seg seg-quality" role="radiogroup">
+            <label><input type="radio" name="extractQuality" value="high"><span><b data-i18n="extractQualityHigh">عالية</b><small data-i18n="extractQualityHighSub">أوضح صوت</small></span></label>
+            <label><input type="radio" name="extractQuality" value="medium" checked><span><b data-i18n="extractQualityMedium">متوسطة</b><small data-i18n="extractQualityMediumSub">متوازنة</small></span></label>
+            <label><input type="radio" name="extractQuality" value="low"><span><b data-i18n="extractQualityLow">حجم صغير</b><small data-i18n="extractQualityLowSub">أسرع للمشاركة</small></span></label>
+          </div>
+        </fieldset>
+
+        <p class="extract-hint" id="extractFormatHint" data-i18n="extractHintMp3">صيغة MP3 متوافقة مع كل الموبايلات والمشغلات وتطبيقات المراسلة.</p>
       </div>
     </section>
 
@@ -591,7 +643,7 @@
     <div class="install-card" id="installCard" hidden>
       <button type="button" class="btn btn-quiet install-btn" id="installBtn" hidden>
         <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
-        <span data-i18n="installBtn">ثبّت «صانع الفيديو» على الموبايل</span>
+        <span data-i18n="installBtn">ثبّت «فيديو ميكر» على الموبايل</span>
       </button>
       <p class="install-tip" id="installIosTip" hidden data-i18n-html="installIos">عشان تفتحه على طول زي التطبيق: اضغط زرار <b>المشاركة</b> تحت، وبعدين اختار <b>«إضافة إلى الشاشة الرئيسية»</b>.</p>
     </div>
@@ -617,13 +669,13 @@
     <button type="button" class="btn btn-primary" id="saveAllBtn" hidden data-i18n="saveAll">حفظ كل الفيديوهات</button>
     <div id="results" class="results"></div>
     <p class="note" id="doneStats" hidden></p>
-    <p class="note" data-i18n="doneNote">بعد الحفظ، الفيديوهات هتلاقيها في «التنزيلات». تقدر ترفعها على تيك توك أو يوتيوب أو إنستجرام.</p>
+    <p class="note" id="doneNote" data-i18n="doneNote">بعد الحفظ، الفيديوهات هتلاقيها في «التنزيلات». تقدر ترفعها على تيك توك أو يوتيوب أو إنستجرام.</p>
     <button type="button" class="btn btn-quiet" id="newBtn" data-i18n="newVideo">فيديو جديد</button>
   </section>
 
   <!-- ERROR -->
   <section id="errorView" class="view narrow-view" hidden aria-label="حصلت مشكلة">
-    <h2 class="view-title" data-i18n="errorTitle">الفيديو ماتعملش</h2>
+    <h2 class="view-title" id="errorTitle" data-i18n="errorTitle">الفيديو ماتعملش</h2>
     <p class="error-text" id="errorText"></p>
     <p class="error-detail" id="errorDetail" dir="ltr"></p>
     <button type="button" class="btn btn-quiet" id="retryBtn" data-i18n="retry">ارجع وجرّب تاني</button>

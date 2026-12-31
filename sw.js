@@ -1,11 +1,11 @@
 // Offline app shell + separate WASM core cache + Android "share to" target.
-const SHELL_CACHE = "dv-v19";
+const SHELL_CACHE = "dv-v20";
 const CORE_CACHE = "dv-core-0.12.9";
 const SHARE_CACHE = "dv-share";
 
 const SHELL = [
   "./", "index.html", "css/app.css",
-  "js/app.js", "js/i18n.js", "js/frame.js", "js/crop.js",
+  "js/app.js", "js/audio-extract.js", "js/i18n.js", "js/frame.js", "js/crop.js",
   "js/framing.js", "js/compositor.js", "js/timeline-view.js", "js/captions.js", "js/ai-captions.js", "js/timeline.js", "js/autosave.js",
   "js/engine.js", "js/engine-webcodecs.js", "js/engine-studio.js", "js/h264.js",
   "vendor/mp4-muxer/mp4-muxer.mjs", "vendor/mediabunny/mediabunny.min.mjs",

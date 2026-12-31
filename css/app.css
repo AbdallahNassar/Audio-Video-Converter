@@ -912,7 +912,8 @@ a.link { text-decoration: none; }
 }
 .audio-tool-btn .i { width: 20px; height: 20px; color: var(--light); }
 .audio-tool-btn:active { background: var(--surface-2); }
-#clearAudios { border-color: transparent; background: transparent; color: var(--muted); font-weight: 700; }
+#clearAudios,
+#clearExtractVideos { border-color: transparent; background: transparent; color: var(--muted); font-weight: 700; }
 
 .batch-box {
   display: flex;
@@ -2078,3 +2079,78 @@ textarea:focus {
   font-size: 11px;
 }
 .timeline-zoom input { width: 80px; min-height: 40px; }
+
+/* Video Maker: 3-mode switcher & Video to Audio mode */
+.seg-modes { grid-template-columns: repeat(3, 1fr); }
+.seg-modes span { padding: 6px 4px; }
+.seg-modes b { font-size: 14px; }
+.seg-modes small { font-size: 11.5px; }
+@media (max-width: 390px) {
+  .seg-modes { grid-template-columns: 1fr; }
+  .seg-modes span {
+    flex-direction: row;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 12px;
+    min-height: 48px;
+    text-align: start;
+  }
+}
+
+.seg-quality { grid-template-columns: repeat(3, 1fr); }
+
+.extract-hint {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 13.5px;
+  line-height: 1.65;
+}
+
+.extract-item-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.extract-item-target {
+  font-size: 12.5px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.result audio {
+  width: 100%;
+  min-height: 48px;
+  border-radius: 10px;
+}
+.result-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.result-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--light-soft);
+  color: var(--light);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+@media (min-width: 960px) {
+  #formView.form-groups[data-mode="extract"] {
+    grid-template-columns: minmax(0, 640px);
+    justify-content: center;
+  }
+  #groupExtractOptions { grid-column: 1; grid-row: 2; }
+}
